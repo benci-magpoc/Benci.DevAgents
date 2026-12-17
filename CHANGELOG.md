@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-17 — ADI-03 through ADI-07
+
+- Prepared architecture review and Unity asset validation skills for reviewed installation.
+- Added isolated skill installation, verification, backup, rollback, and restore.
+- Documented ownership, orchestration, future project adoption, and recovery after a failed guidance update.
+- Verified the cross-project offline handoff, three representative archived packages, and isolated Codex discovery.
+- Recorded the checkpoint results and exact skill definitions in [the completion report](Documentation/Reports/ADI-03-through-ADI-07.md).
+
 ## 2026-12-17 — ADI-02
 
 - Established the independent local Git repository and technology-independent global working agreements.

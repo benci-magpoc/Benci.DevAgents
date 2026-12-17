@@ -1,15 +1,17 @@
 # Benci.DevAgents
 
-This independent local repository owns shared Codex guidance. ADI-02 provides a short, technology-independent global `AGENTS.md`, an installation procedure, and placeholders for future shared capabilities.
+This independent local repository owns shared Codex guidance. It provides a short, technology-independent global `AGENTS.md`, reviewed shared skills, and maintenance procedures.
 Application repositories own their conventions, implementation, and project procedures.
 
 | Path | Responsibility |
 | --- | --- |
 | `AGENTS.md` | Canonical global working agreements. |
 | `procedures/Manage-GlobalInstructions.ps1` | Install, verify, back up, or roll back the global instruction file. |
-| `agents/` | Reserved for future shared roles. |
-| `skills/` | Reserved for future reusable skills. |
-| `CHANGELOG.md` | Reviewed changes to the foundation. |
+| `agents/` | Shared role inventory. Built-in roles cover current assignments. |
+| `skills/` | Reviewed shared skill source. |
+| `procedures/Manage-SharedSkill.ps1` | Install, verify, back up, roll back, or restore one shared skill. |
+| `Documentation/` | Skill operations, orchestration, and checkpoint reports. |
+| `CHANGELOG.md` | Reviewed infrastructure changes. |
 
 ## Install and verify on Windows
 
@@ -90,12 +92,34 @@ Run the procedures while the global file is free of concurrent edits.
 ```
 
 If the installed file gained edits, review and back it up before deciding how to
-reconcile it. After rollback, start a fresh Codex session to see the restored
-instruction state. For an update, back up the managed installation, roll it back
-to absence from its supplying revision, then install and verify from the reviewed
-new revision. If installation fails, use the saved file with the rollback procedure.
+reconcile it. After rollback, start a fresh Codex session to see the restored state.
+
+For an update, keep both revisions available in separate checkouts and verify the
+installed file against the supplying revision. Record the installed hash, back up
+the exact bytes outside the checkout, and check the new revision's source and any
+existing override before removing the old copy. Use the installed revision to roll
+back to absence, then install and verify from the reviewed new revision.
+
+If the new install fails after removal and the target is absent, recover with the
+**previous revision's procedure**, which still has its original source `AGENTS.md`.
+
+```powershell
+# $previousInstaller points to Manage-GlobalInstructions.ps1 in the intact prior checkout.
+& $previousInstaller -Action Rollback -BackupFile $guidanceBackup
+& $previousInstaller -Action Verify
+```
+
+If the target already exists after the failure, compare its hash with both reviewed
+revisions and preserve unexpected content for review. If a verified new file is
+present and you want to restore the prior copy, use the new revision's procedure
+with `-Action Rollback -BackupFile $guidanceBackup`. An override remains in effect
+until it is reviewed separately.
 
 ## Maintain the foundation
+
+See [shared skill operations](Documentation/Skill-Operations.md) for inventory,
+installation, backup, rollback, and future project setup. See [orchestration](Documentation/Orchestration.md)
+for delegation, serialized asset ownership, integration, and independent review.
 
 Keep always-loaded guidance brief. Put shared procedures in skills only after repeated
 use, and reserve custom roles for distinct responsibilities. Use descriptive names
