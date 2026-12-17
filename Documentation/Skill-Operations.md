@@ -1,6 +1,6 @@
 # Maintain and install shared skills
 
-`Benci.DevAgents` is the versioned source for shared capabilities. Keep project workflows and contracts in their application repositories. Copy only reviewed skills from a known Git revision. Shared skills are prepared for installation, with global activation left to the developer.
+`Benci.DevAgents` is the versioned source for shared capabilities. Keep project workflows and contracts in their application repositories. Copy only reviewed skills from a known Git revision. Each installation is scoped to the reviewed skills and approved destination. See the [developer guide](Developer-Guide.md) for the current workflow and activation record.
 
 ## Choose a destination
 
@@ -18,7 +18,7 @@ $skillName = 'eng-architecture-review'
 
 Installation stages and hashes a regular package tree before moving it into place. An identical installation can be repeated. Different existing files and same-name packages produce an error. Verification compares paths and SHA-256 hashes against the reviewed source. Keep a shared package self-contained and use regular files and directories.
 
-Use a fresh Codex session or the local `codex debug prompt-input` preview to verify discovery. Confirm the expected skill name and location. A discovery check establishes selection visibility. Use a realistic prompt to assess procedural behavior.
+Use a fresh context and check its skill picker or the local Codex app-server `skills/list` catalog. Confirm the expected skill name, location, and enabled status. The `debug prompt-input` preview can verify instruction layering. Discovery establishes availability. A representative task exercises procedural behavior.
 
 ## Back up and roll back
 

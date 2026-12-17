@@ -117,6 +117,9 @@ until it is reviewed separately.
 
 ## Maintain the foundation
 
+Start with the [developer guide](Documentation/Developer-Guide.md) for choosing skills,
+explicit invocation, delegation, and example prompts.
+
 See [shared skill operations](Documentation/Skill-Operations.md) for inventory,
 installation, backup, rollback, and future project setup. See [orchestration](Documentation/Orchestration.md)
 for delegation, serialized asset ownership, integration, and independent review.
