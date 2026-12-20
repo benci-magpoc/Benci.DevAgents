@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-20 — Development storage
+
+- Added global protection for unfinished work and a [validation storage procedure](Documentation/Validation-Storage.md) covering explicit approval, verified recovery and before-and-after checks.
+- Added a creation-only PowerShell helper for isolated validation copies on a dedicated volume. The helper never removes data.
+
 ## 2026-12-17 — ADI-08
 
 - Activated the two reviewed shared skills in the personal Codex profile and verified source hashes and project-scoped discovery.
