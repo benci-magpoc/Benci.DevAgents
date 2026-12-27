@@ -1,0 +1,362 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Benci development ledger v1 (Project.json and Tasks/*.json)",
+  "$defs": {
+    "path": {
+      "type": "string",
+      "pattern": "^[^\\\\:\\u0000-\\u001f]+$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9]*(-[A-Z0-9]+)+$"
+    },
+    "oid": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$"
+    },
+    "proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "$ref": "#/$defs/path"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": ["file", "sha256"]
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "enum": [
+            1
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "anchor": {
+          "$ref": "#/$defs/oid"
+        },
+        "destination": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "rejections": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 0,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "path": {
+                "$ref": "#/$defs/path"
+              },
+              "blob": {
+                "$ref": "#/$defs/oid"
+              },
+              "reason": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "supersededBy": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "required": ["id", "path", "reason"]
+          }
+        },
+        "references": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "initiative": {
+                "$ref": "#/$defs/id"
+              },
+              "referrer": {
+                "type": "string",
+                "minLength": 1
+              },
+              "owner": {
+                "type": "string",
+                "minLength": 1
+              },
+              "anchor": {
+                "$ref": "#/$defs/oid"
+              },
+              "destination": {
+                "type": "string",
+                "minLength": 1
+              },
+              "task": {
+                "$ref": "#/$defs/id"
+              },
+              "revision": {
+                "$ref": "#/$defs/oid"
+              },
+              "status": {
+                "enum": [
+                  "open",
+                  "integrated",
+                  "accepted",
+                  "superseded"
+                ]
+              },
+              "supersededBy": {
+                "$ref": "#/$defs/id"
+              },
+              "disposition": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "action": {"enum": ["retire", "supersede"]},
+                  "successor": {"$ref": "#/$defs/id"},
+                  "proof": {"$ref": "#/$defs/proof"}
+                },
+                "required": ["action", "proof"]
+              }
+            },
+            "required": [
+              "initiative",
+              "referrer",
+              "owner",
+              "anchor",
+              "destination",
+              "task",
+              "revision",
+              "status"
+            ]
+          }
+        },
+        "initiatives": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 0,
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": ["version", "name", "anchor", "destination", "rejections", "initiatives"]
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "enum": [
+            1
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "owner": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "objective": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "criteria": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "branch": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "baseline": {
+          "$ref": "#/$defs/oid"
+        },
+        "dependsOn": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 0,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "requires": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 0,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/path"
+              },
+              "blob": {
+                "$ref": "#/$defs/oid"
+              }
+            },
+            "required": ["path"]
+          }
+        },
+        "paths": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/path"
+          }
+        },
+        "implementation": {
+          "enum": ["planned", "active", "interrupted", "implemented", "deferred", "rejected", "superseded"]
+        },
+        "preservation": {
+          "enum": ["working-copy", "committed"]
+        },
+        "commits": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 0,
+          "items": {
+            "$ref": "#/$defs/oid"
+          }
+        },
+        "localFiles": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/path"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "integration": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": ["pending", "verified"]
+            },
+            "revision": {
+              "$ref": "#/$defs/oid"
+            }
+          },
+          "required": ["status"]
+        },
+        "sourceTest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": ["not-run", "passed", "failed"]
+            },
+            "proof": {
+              "$ref": "#/$defs/proof"
+            }
+          },
+          "required": ["status"]
+        },
+        "regression": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": ["not-run", "passed", "failed"]
+            },
+            "proof": {
+              "$ref": "#/$defs/proof"
+            }
+          },
+          "required": ["status"]
+        },
+        "acceptance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": ["pending", "accepted", "rejected", "deferred"]
+            },
+            "proof": {
+              "$ref": "#/$defs/proof"
+            }
+          },
+          "required": ["status"]
+        },
+        "pending": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 0,
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "next": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "instructionTransfer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "$ref": "#/$defs/oid"
+            },
+            "via": {
+              "$ref": "#/$defs/oid"
+            }
+          },
+          "required": [
+            "source",
+            "via"
+          ]
+        },
+        "historicalDependencies": {
+          "$ref": "#/$defs/proof"
+        },
+        "historicalOverlap": {
+          "$ref": "#/$defs/proof"
+        },
+        "supersededBy": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": ["version", "id", "owner", "objective", "criteria", "branch", "baseline", "dependsOn", "requires", "paths", "implementation", "preservation", "commits", "localFiles", "integration", "sourceTest", "regression", "acceptance", "pending", "next"]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "project": {
+      "$ref": "#/$defs/project"
+    },
+    "tasks": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/task"
+      }
+    }
+  },
+  "required": ["project", "tasks"]
+}
