@@ -1,6 +1,6 @@
-# GWF-01 · Local mode candidate 1
+# GWF-01 · Local assignment workflow
 
-Use a clean persistent worker with the operation-scoped coordinator. Existing callers keep their pinned continuity procedure. Keep this candidate opt-in pending destination acceptance. This procedure does not replace the integrity or protected intake gates.
+Use a clean persistent worker with the operation-scoped coordinator. Existing callers keep their pinned continuity procedure. Use the reviewed installation for eligible new work. This procedure does not replace the integrity or protected intake gates.
 
 ## Start and recover
 
@@ -10,7 +10,7 @@ In Local mode open an idle registered worker. Fetch the verified origin without 
 $gwf = Join-Path $foundation procedures/Invoke-Gwf.ps1
 & $gwf -Operation status -Repository $repo -Database $db
 & $gwf -Operation plan -Repository $repo -Database $db -Request $plan
-& $gwf -Operation acquire -Repository $repo -Database $db -Request $assignment
+& $gwf -Operation begin -Repository $repo -Database $db -Request $assignment
 ```
 
 The JSON plan has an id and cards with id, repository, milestone, owner, depends (card IDs), interfaces, assets, acceptance, tests and reuse. Resolve dependency cycles first. Use one writer per milestone and sequential cards unless boundaries are independent. Wait for actual prerequisite integration. Keep cross-project revisions, schemas, import contracts, package sources and toolchains pinned. Skill tags, modifiers, preview UI, release switches and versioned saves remain backlog.
@@ -38,3 +38,13 @@ Use targeted feature tests, combined dependency coverage for PRs, staged milesto
 For a bounded local file verification use enqueue with id, input, sha256 and limit, then watch with id. Restart watch against the same database. It polls at one second for up to 60 checks and dispatches no model, build or simulation. Check CPU, memory, disk and timing constraints separately before heavy operations. Pin admission, trigger feasibility and telemetry before scheduling gameplay.
 
 Run python -I -B tests/test_gwf.py with a fresh admitted validation Project directory as its last argument. Tests use disposable local origins. Preserve evidence and return to the unchanged legacy launcher on regression. Keep worker edits, history, receipts and coordination database. Never reset a shared branch.
+
+## New assignments
+
+Use the versioned local installation for eligible idle workers. The portable distribution requires the operator's reviewed continuity schema, validator and private preservation records. Never execute code supplied by a PR as the trusted installation. Keep the prior launcher for ongoing assignments. Existing adoption branches keep their original destination until a verified transition. Preserve main or master and confirm stable production separately. Keep investigation work out of integration.
+
+Register and commit the task on a clean worker branch. Use plan with origin URLs as repositories and full milestone names and a branch for every card. Ordered cards within a milestone inherit previous dependencies. Parallel exceptions require an explicit boundary. Use ready with the plan ID. For begin include plan, parent, upstream and remote in the assignment. Upstream names a published branch whose fetched SHA must match remote and be contained in the checkout. Use resume with id, owner, next, upstream and remote after interruptions, then handoff with id, owner and next. Gate failures keep the reservation for recovery. Always run the existing strict Integration and Closeout checks on the destination. The local controller does not decide product acceptance.
+
+For candidate supply parent for feature work or production for a verified release route. Use follow with a distinct id, owner, parent, branch and expected child SHA only for idle local branches under the integration writer. Readback schedules children, in milestone order. Use sync with an id to retry. Owners merge verified updates into clean checked-out branches, then use checkpoint with id, owner, next and expected SHA. It requires parent inclusion before clearing the waiting operation. Refresh the existing PR after publication, recalculate the candidate and recheck the changed result. Keep frozen candidates fixed. For fix-route supply the integrated production queue ID as production. Create an integration/hotfix- branch per recorded target, cherry-pick the verified production fix and run targeted checks. Use select-tests with base, head and mandatory suites to add coverage.
+
+Bounded watch accepts a workerTask on enqueue. After release and file verification, action sync retries eligible local propagation. Inspect pending sync after a successful wake. No persistent scheduler or model dispatch is installed.

@@ -100,6 +100,16 @@ class Trial(unittest.TestCase):
         self.approve(item)
         self.merge(item)
         self.assertIn(b.name,self.call('status')['sync'])
+        with self.assertRaises(ValueError):
+            self.call('checkpoint',b.name,b,owner=b.name,next='verify',expected=tips[1])
+        self.call('enqueue','pending',action='sync',input=str(self.pin),sha256=sha(self.pin),limit=3)
+        self.assertEqual(self.call('tick','pending')['state'],'waiting')
+        git(b,'merge','--no-edit','development')
+        self.call('checkpoint',b.name,b,owner=b.name,next='verify',expected=git(b,'rev-parse','HEAD'))
+        self.assertEqual(self.call('tick','pending')['state'],'waiting')
+        git(a,'merge','--no-edit','development')
+        self.call('checkpoint','C',a,owner='C',next='verify',expected=git(a,'rev-parse','HEAD'))
+        self.assertEqual(self.call('tick','pending')['state'],'done')
 
     def test_review_queue_drift_and_conflict(self):
         self.g('switch','-qc','feature/one')
@@ -142,6 +152,8 @@ class Trial(unittest.TestCase):
         prod=self.candidate('hotfix/issue','main')
         self.approve(prod)
         merged=self.merge(prod)
+        fixes=self.call('fix-route','issue',production='A')
+        self.assertEqual(set(fixes),{'development','release/test'})
         self.assertNotIn('unreleased',self.g('ls-tree','--name-only',merged))
         self.g('switch','-qc','milestone/repair','development')
         self.g('cherry-pick',fix)
@@ -240,6 +252,96 @@ class Trial(unittest.TestCase):
         one['depends']=['two']
         with self.assertRaises(ValueError):
             api['plan']([one,two])
+
+
+
+    def test_propagation(self):
+        for branch,parent in [('milestone/m','development'),('feature/s','milestone/m')]:
+            self.g('branch',branch)
+            self.call('follow',branch,branch=branch,parent=parent,expected=self.base,owner='lead')
+        self.g('switch','-qc','milestone/a')
+        self.commit(self.root,'a.py','a')
+        item=self.candidate('milestone/a','development')
+        self.approve(item)
+        stage=self.proof(item,'stage',build='frozen',flags=[],dependencies=[])
+        self.proof(item,'accept',build='frozen',stageHash=stage['receipts']['stage'][1],
+                   authority='fixture',result='accepted')
+        self.candidate('feature/s','milestone/m','existing')
+        tip=self.merge(item)
+        self.assertEqual(self.g('rev-parse','feature/s'),tip)
+        self.assertEqual(self.call('status')['queue']['existing']['state'],'rebuild')
+        self.assertEqual(self.call('sync'),{})
+        self.assertIn('targeted',self.call('select-tests',base=self.base,head=tip,mandatory=[]))
+        with self.assertRaises(ValueError):
+            api['route']('investigation/x','development',None)
+
+    def test_automatic_checkpoint(self):
+        self.g('worktree','add','-qb','feature/x',str(self.d/'worker'))
+        self.acquire(self.d/'worker','feature/x','W','Developer')
+        self.call('enqueue','wait',workerTask='W',input=str(self.pin),sha256=sha(self.pin),
+                  action='sync',limit=25)
+        req=self.d/'watch.json'
+        req.write_text('{"id":"wait"}')
+        with subprocess.Popen([sys.executable,'-I','-B',str(CLI),'watch',str(self.root),
+                               str(self.db),str(req)],stdout=subprocess.PIPE) as child:
+            for i in range(100):
+                if self.call('status')['jobs']['wait']['reason']=='worker reserved':
+                    break
+                time.sleep(.1)
+            self.assertLess(i,99)
+            self.call('release','W',self.d/'worker',owner='W',next='done',expected=self.base)
+            result=json.loads(child.communicate(timeout=30)[0])
+        self.assertEqual(result['state'],'done')
+        self.assertEqual(self.call('tick','wait'),result)
+
+    def test_scoped_gate(self):
+        anchor=self.base
+        doc='Documentation/Development/'
+        base=self.commit(self.root,doc+'Project.json',json.dumps(dict(version=1,name='Trial',
+            anchor=anchor,destination='main',rejections=[],initiatives=['Guard existing work'])))
+        for key in ['ONE-01','TWO-02']:
+            branch='feature/'+key
+            p=self.d/key
+            self.g('worktree','add','-qb',branch,str(p),base)
+            record=dict(version=1,id=key,owner=key,objective='Branch-local edits',criteria='Targeted checks',
+                branch=branch,baseline=base,dependsOn=[],requires=[],paths=['common'],
+                implementation='planned',preservation='working-copy',commits=[],localFiles={},
+                integration=dict(status='pending'),sourceTest=dict(status='not-run'),
+                regression=dict(status='not-run'),acceptance=dict(status='pending'),
+                pending=['Verify branch'],next='Write code')
+            start=self.commit(p,doc+'Tasks/'+key+'.json',json.dumps(record))
+            self.call('acquire',key,p,branch=branch,base=start,pins=self.pins,task=key,worker=key,
+                      owner=key,next='implement',paths=['common'],recovery='fixture')
+        one,two=self.d/'ONE-01',self.d/'TWO-02'
+        (two/'common').write_text('other\n')
+        prior=subprocess.run(['pwsh','-NoProfile','-File',str(CLI.with_name('Test-DevelopmentContinuity.ps1')),
+            '-Mode','Preflight','-TaskId',one.name,'-Repository',str(one)],capture_output=True)
+        self.assertFalse(json.loads(prior.stdout)['allowed'])
+        report=api['run_gate'](one,self.db,one.name,'Preflight')
+        self.assertTrue(report['risks'])
+        self.commit(one,'common','mine\n')
+        self.commit(two,'common','other\n')
+        for p in [one,two]:
+            self.call('check',p.name,p,owner=p.name,next='verify')
+            api['run_gate'](p,self.db,p.name,'Preflight')
+        with self.assertRaisesRegex(ValueError,'merge-tree'):
+            api['candidate'](one,'feature/ONE-01','feature/TWO-02')
+        self.pin.write_text('tampered')
+        with self.assertRaisesRegex(ValueError,'protected'):
+            api['run_gate'](one,self.db,one.name,'Preflight')
+
+    def test_serial_plan(self):
+        card=dict(repository='repo',milestone='milestone/a',interfaces=['api'],assets=['data'],
+                  owner='team',tests=['unit'],acceptance='review',reuse='fixture')
+        cards=[dict(card,id=x,branch='feature/'+x,depends=[]) for x in 'ABC']
+        cards[2]['milestone']='milestone/c'
+        self.call('plan',cards=cards)
+        self.assertEqual(self.call('ready'),['A','C'])
+        with self.assertRaisesRegex(ValueError,'already assigned'):
+            self.call('plan','second',cards=cards)
+        with self.assertRaisesRegex(ValueError,'plan mismatch'):
+            self.candidate('feature/A','milestone/a')
+
 
 
 if __name__=='__main__':

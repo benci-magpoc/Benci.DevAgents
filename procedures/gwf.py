@@ -227,6 +227,190 @@ class State:
             return result
 
 
+
+def run_gate(root, database, key, mode):
+    """Use the paired trusted schema and semantic checker, with an external reservation."""
+    gate = Path(__file__).with_name('Test-DevelopmentContinuity.ps1')
+    peer=gate.with_name('foundation-peer.txt')
+    extra=['-Peer','Benci.DevAgents='+peer.read_text(encoding='utf8').strip()] if (
+        peer.exists() and root.name in ('GameAssetStudio','RogueAndExile')) else []
+    result = subprocess.run(['pwsh','-NoProfile','-File',str(gate),'-Repository',str(root),
+                             '-TaskId',key,'-Mode',mode,*extra], capture_output=True,encoding='utf8',
+                            env=dict(os.environ, BENCI_GWF_DATABASE=str(database.resolve())))
+    report = json.loads(result.stdout)
+    require(not result.returncode and report.get('allowed') and report.get('validator')=='GWF-01',
+            str(report.get('errors','scoped gate unavailable')))
+    return dict(mode=mode, destination=report['destination'], risks=report['risks'],
+                validator=report['validator'])
+
+
+def route(source, target, production, parent=None):
+    if source.startswith('feature/'):
+        require(parent and target==parent and target.startswith('milestone/'), 'wrong milestone')
+    elif source.startswith('milestone/'):
+        require(target=='development','wrong development destination')
+    elif source.startswith(('hotfix/', 'release/')):
+        require(production in ('main','master') and target==production, 'production authority required')
+    elif source.startswith('integration/hotfix-'):
+        require(target=='development' or target.startswith('release/'), 'wrong fix destination')
+    else:
+        raise ValueError('investigation, archive or unclassified source cannot integrate')
+
+
+def prerequisites(cards):
+    """Preserve explicit edges, default to one writer and serial cards in each milestone."""
+    last, owners = {}, {}
+    for card in cards:
+        group = (card['repository'], card['milestone'])
+        prior = last.get(group)
+        if card.get('parallel'):
+            require(card.get('boundary') and prior, 'missing independent boundary')
+        else:
+            require(owners.setdefault(group,card['owner']) == card['owner'], 'milestone owner changed')
+            for dependency in prior or []:
+                if dependency not in card['depends']:
+                    card['depends'].append(dependency)
+        last[group] = (prior if card.get('parallel') else []) + [card['id']]
+    return plan(cards)
+
+
+def select_tests(paths, mandatory, release=False):
+    suites = set(mandatory)
+    for path in paths:
+        if path.startswith(('Documentation/', 'docs/')) or path.endswith('.md'):
+            suites.add('documentation')
+        elif path.startswith(('Assets/','ProjectSettings/','Packages/')):
+            suites.update(('serialized-assets','runtime-registration','impacted-playmode'))
+            if path.startswith(('ProjectSettings/','Packages/')) or path.endswith(('.unity','.prefab')):
+                suites.add('full-regression')
+        elif path.endswith(('.py','.ps1','.cs','.xaml')):
+            suites.update(('targeted','impacted-dependencies'))
+        else:
+            suites.add('full-regression')
+    if release:
+        suites.add('full-regression')
+    return sorted(suites)
+
+
+def guarded_update(root, parent, parent_tip, child, before, after):
+    """Atomic local transaction only. No checked-out destination and no remote writes."""
+    require(parent != child and child.startswith(('milestone/','feature/','integration/')),
+            'unsafe propagation target')
+    require('branch refs/heads/'+child not in git(root,'worktree','list','--porcelain').splitlines(),
+            'checked-out branch requires its owner')
+    git(root,'merge-base','--is-ancestor',before,after)
+    git(root,'merge-base','--is-ancestor',parent_tip,after)
+    git(root,'update-ref','--stdin',
+        data=f'start\nverify refs/heads/{parent} {parent_tip}\n'
+             f'update refs/heads/{child} {after} {before}\nprepare\ncommit\n')
+
+
+def downstream(state, repo, branch, tip):
+    for key, row in state.get('followers',{}).items():
+        if (row['repository']!=repo or row['parent']!=branch or row['frozen']
+                or row.get('completed') or row['branch'].startswith('archive/')):
+            continue
+        state['sync'][key]=dict(parent=branch,tip=tip,owner=row['owner'],next='synchronize')
+
+
+def synchronize(root, state, repo):
+    """Drain a bounded dependency chain. Owners handle checked-out or conflicting branches."""
+    result = {}
+    followers = state.get('followers',{})
+    pending = sorted(followers,key=lambda k: followers[k]['parent']!='development')
+    for key in pending:
+        if key not in state['sync']:
+            continue
+        row = followers[key]
+        if repo != row['repository'] or row['frozen'] or row.get('completed'):
+            continue
+        if any(k in state['sync'] and f['repository']==repo and f['branch']==row['parent']
+               for k,f in followers.items()):
+            continue
+        child, parent = row['branch'],row['parent']
+        job = state['sync'][key]
+        try:
+            require(not any(w['repository']==repo and child in (w['branch'],w.get('integration'))
+                            for w in state['workers'].values()), 'owner checkpoint required')
+            require(not any(q['repository']==repo and q['source']==child and
+                            q['state']!='integrated' and q.get('stage') for q in state['queue'].values()),
+                    'frozen QA candidate')
+            before, incoming = ref(root,child),ref(root,parent)
+            require(job['tip']==incoming,'parent advanced without verified readback')
+            require(before == row['expected'], 'child advanced outside registration')
+            fork = git(root,'merge-base',before,incoming)
+            if fork != incoming:
+                if fork != before:
+                    tree = git(root,'merge-tree','--write-tree',before,incoming)
+                    after = git(root,'commit-tree',tree,'-p',before,'-p',incoming,
+                                '-m','Synchronize '+parent+' into '+child)
+                else:
+                    after = incoming
+                guarded_update(root,parent,incoming,child,before,after)
+                row['expected']=after
+                for qid,q in state['queue'].items():
+                    if q['repository']==repo and q['state']!='integrated' and child in (q['source'],q['target']):
+                        changed(q,'rebuild')
+                        state.setdefault('refresh',{})[qid]=dict(branch=child,tip=after,
+                            next='refresh existing PR, review and combined checks')
+                downstream(state,repo,child,after)
+                result[key]=after
+            else:
+                result[key]='current'
+            del state['sync'][key]
+        except (ValueError, OSError) as exc:
+            job.update(next=str(exc),attempts=job.get('attempts',0)+1)
+            result[key]=job['next']
+    return result
+
+
+def workflow(root, state, repo, op, req):
+    key = req['id']
+    if op == 'select-tests':
+        git(root,'merge-base','--is-ancestor',req['base'],req['head'])
+        paths = git(root,'diff','--name-only',req['base'],req['head']).splitlines()
+        return select_tests(paths,req['mandatory'],req.get('release'))
+    if op == 'ready':
+        cards = state['plans'][key]['cards']
+        done = set()
+        for card in cards:
+            item=state['queue'].get(card['id'],{})
+            if (item.get('state')=='integrated' and
+                (item['repository'],item['source'],item['target'])==
+                (card['repository'],card['branch'],card['milestone'])):
+                done.add(card['id'])
+        return [c['id'] for c in cards if c['id'] not in done and set(c['depends'])<=done]
+    if op == 'follow':
+        child,parent=req['branch'],req['parent']
+        require((child.startswith('milestone/') and parent=='development') or
+                (child.startswith('feature/') and parent.startswith('milestone/')), 'unsafe parent')
+        followers = state.setdefault('followers',{})
+        require(key not in state['workers'] and key not in followers and not any(f['branch']==child and f['repository']==repo
+                                                for f in followers.values()),'already registered')
+        require(ref(root,child)==req['expected'] and req['owner'], 'unverified follower')
+        ref(root,parent)
+        followers[key]=dict(req,repository=repo,frozen=bool(req.get('frozen')))
+        if not req.get('frozen'):
+            state['sync'][key]=dict(parent=parent,tip=ref(root,parent),owner=req['owner'],
+                                    next='initial synchronization')
+        return followers[key]
+    if op == 'sync':
+        return synchronize(root,state,repo)
+    if op == 'fix-route':
+        fix=state['queue'][req['production']]
+        require(fix['repository']==repo and fix['source'].startswith('hotfix/')
+                and fix['state']=='integrated', 'production first')
+        git(root,'merge-base','--is-ancestor',fix['result'],ref(root,fix['target']))
+        targets=['development']+git(root,'branch','--list','--format=%(refname:short)','release/*').splitlines()
+        routes = state.setdefault('fixes',{}).setdefault(key,{})
+        for target in targets:
+            routes.setdefault(target,dict(fix=fix['head'],baseline=ref(root,target),
+                                      next='apply accepted fix on separate branch and revalidate'))
+        return routes
+    raise ValueError('unknown workflow operation')
+
+
+
 def dispatch(root, state, op, req):
     root = root.resolve()
     repo = git(root, 'remote', 'get-url', 'origin')
@@ -234,8 +418,17 @@ def dispatch(root, state, op, req):
             'use a credential-free origin')
     workers, queue = state['workers'], state['queue']
     key = req['id']
+    if op in ('follow','select-tests','fix-route','ready','sync'):
+        return workflow(root,state,repo,op,req)
     if op == 'plan':
-        order = plan(req['cards'])
+        order = prerequisites(req['cards'])
+        for c in req['cards']:
+            require(c['branch'].startswith('feature/') and c['milestone'].startswith('milestone/'),
+                    'invalid plan route')
+        if key not in state['plans']:
+            taken=set(queue)|set(workers)|{c['id'] for plan in state['plans'].values() for c in plan['cards']}
+            require(not taken.intersection(order),'task already assigned')
+        require(key not in state['plans'] or state['plans'][key]['cards']==req['cards'], 'plan changed')
         state['plans'][key] = dict(cards=req['cards'], order=order)
         return order
     if op == 'acquire':
@@ -243,7 +436,10 @@ def dispatch(root, state, op, req):
         head = ref(root, branch)
         require(head == req['base'] and branch == req['branch'], 'unexpected checkout')
         require(not git(root, 'status', '--porcelain'), 'working changes need handoff')
-        require(key not in workers, 'reserved task')
+        require(key not in workers and key not in state.get('followers',{}), 'reserved task')
+        require(not req.get('frozen') and req['owner'] and req['worker'], 'missing live writer')
+        if req.get('integration'):
+            git(root,'check-ref-format','refs/heads/'+req['integration'])
         check_pins(req['pins'])
         if (root/'Documentation/Development/Project.json').exists():
             require(req.get('task') == key, 'registered task required')
@@ -255,26 +451,41 @@ def dispatch(root, state, op, req):
                     and set(req['paths']) == set(record['paths']), 'inactive or changed scope')
             for dep in record['dependsOn']:
                 included(root, dep, head)
+        if req.get('plan'):
+            plan_id=req['plan']
+            require(key in workflow(root,state,repo,'ready',dict(id=plan_id)), 'unmet prerequisites')
+            card=next(c for c in state['plans'][plan_id]['cards'] if c['id']==key)
+            require((card['repository'],card['owner'],card['milestone'],card['branch'])==
+                    (repo,req['owner'],req['parent'],branch), 'wrong plan')
         warnings = []
         for other in workers.values():
             require(other['worker'].casefold() != req['worker'].casefold()
                     and Path(other['root']) != root, 'reserved worker')
             if other['repository'].casefold() == repo.casefold():
                 require(other['branch'].casefold() != branch.casefold(), 'reserved branch')
-                if req.get('integration'):
-                    require(other.get('integration') != req['integration'], 'integration reserved')
+                require(not ({v.casefold() for v in (branch,req.get('integration')) if v} &
+                             {v.casefold() for v in (other['branch'],other.get('integration')) if v}),
+                        'integration reserved')
                 warnings.extend(set(req['paths']) & set(other['paths']))
         workers[key] = dict(req, root=str(root), repository=repo, commit=head, heartbeat=time.time(),
                             changes=[], attempts=0, remote=req.get('remote'), recovery=req['recovery'])
         return sorted(warnings)
-    if op in ('heartbeat', 'release', 'check'):
+    if op in ('heartbeat', 'release', 'check','checkpoint'):
         w = workers[key]
         require(Path(w['root']) == root and repo == w['repository'] and w['owner'] == req['owner']
                 and git(root, 'symbolic-ref','--short','HEAD') == w['branch'], 'owner mismatch')
         check_pins(w['pins'])
         w.update(commit=ref(root, w['branch']), heartbeat=time.time(),
                  changes=git(root, 'status', '--porcelain').splitlines(), next=req['next'])
+        if op == 'checkpoint':
+            pending=state['sync'][key]
+            require(not w.get('frozen') and not w['changes'] and w['commit']==req['expected']
+                    and w['parent']==pending['parent'] and pending['tip']==ref(root,w['parent']),
+                    'checkpoint drift')
+            git(root,'merge-base','--is-ancestor',pending['tip'],w['commit'])
+            del state['sync'][key]
         if op == 'release':
+            require(key not in state['sync'],'checkpoint required')
             require(not w['changes'] and w['commit'] == req['expected'], 'handoff changed')
             del workers[key]
         return w
@@ -284,6 +495,14 @@ def dispatch(root, state, op, req):
             if other_id != key and other['state'] != 'integrated':
                 require((repo,req['source'],req['target']) !=
                         (other['repository'],other['source'],other['target']), 'existing PR identity')
+        entries=[c for plan in state['plans'].values() for c in plan['cards'] if c['id']==key]
+        if entries:
+            require(len(entries)==1 and entries[0]['repository']==repo
+                    and entries[0]['branch']==req['source']
+                    and entries[0]['milestone']==req['target']
+                    and set(entries[0]['depends'])<=set(req['depends']), 'plan mismatch')
+        if (root/'Documentation/Development/Project.json').exists() or req.get('parent'):
+            route(req['source'],req['target'],req.get('production'),req.get('parent'))
         c = candidate(root, req['source'], req['target'])
         if req['source'].startswith('hotfix/'):
             require(req['target'] in ('main','master'), 'hotfix must target production')
@@ -339,7 +558,7 @@ def dispatch(root, state, op, req):
             item['accepted'] = proof['result']=='accepted'
         return item
     if op == 'next':
-        for qid, item in queue.items():
+        for qid, item in sorted(queue.items(),key=lambda pair: not pair[1]['source'].startswith('hotfix/')):
             if item['repository'] != repo or item['target'] != req['target'] or item['state']=='integrated':
                 continue
             if not fresh(root, item):
@@ -371,12 +590,25 @@ def dispatch(root, state, op, req):
         tip = ref(root, item['target'])
         require(git(root,'show','-s','--format=%P',tip).split()==[item['base'],item['head']]
                 and git(root,'rev-parse',tip+'^{tree}')==item['tree'], 'unexpected merge result')
+        require(ref(root,item['source'])==item['head'], 'unexpected source')
+        require(item['state']!='integrated','duplicate readback')
         item.update(state='integrated', result=tip)
+        for fid,row in state.get('followers',{}).items():
+            if row['repository']==repo and row['branch']==item['source']:
+                row['completed']=True
+                state['sync'].pop(fid,None)
+            if row['repository']==repo and row['branch']==item['target'] and row['expected']==item['base']:
+                row['expected']=tip
+        downstream(state,repo,item['target'],tip)
+        for other in queue.values():
+            if other['repository']==repo and other['state']!='integrated' and not fresh(root,other):
+                changed(other,'rebuild')
         for w in workers.values():
             if w['repository']==repo and w.get('parent')==item['target'] and not w.get('frozen') \
-                    and not w['branch'].startswith('archive/') and w['commit']!=tip:
+                    and not w['branch'].startswith('archive/') and w['commit']!=tip and w['branch']!=item['source']:
                 state['sync'][w['id']] = dict(parent=item['target'], tip=tip, owner=w['owner'],
                                                next='synchronize at safe checkpoint')
+        item['propagated']=synchronize(root,state,repo)
         return item
     if op == 'evidence':
         fields = ('runtime','dependencies','settings','tests','toolchain','platform','flags','identity')
@@ -394,22 +626,33 @@ def dispatch(root, state, op, req):
     if op == 'enqueue':
         jobs = state['jobs']
         if key in jobs:
+            require(jobs[key].get('repository')==repo, 'wrong job repository')
             require(jobs[key]['request']==req, 'job identity changed')
         else:
-            jobs[key] = dict(request=req, state='waiting', reason='awaiting input', attempts=0)
+            jobs[key] = dict(repository=repo,request=req, state='waiting', reason='awaiting input', attempts=0)
         return jobs[key]
     if op == 'tick':
         job = state['jobs'][key]
+        require(job.get('repository')==repo,'wrong job repository')
         task = job['request']
         if job['state'] == 'waiting':
             job['attempts'] += 1
             p = Path(task['input'])
-            if p.is_file():
+            if task.get('workerTask') in workers:
+                job.update(reason='worker reserved')
+            elif p.is_file():
                 ok = sha(p) == task['sha256']
                 job.update(state='done' if ok else 'blocked',
                            reason='verified input' if ok else 'identity changed',
                            finished=time.time())
-            elif job['attempts'] >= task['limit']:
+                if ok and task.get('action')=='sync':
+                    job['result']=synchronize(root,state,repo)
+                    blocked=[k for k in state['sync'] if
+                             (workers.get(k) or state.get('followers',{}).get(k,{})).get('repository')==repo]
+                    if blocked:
+                        job.pop('finished',None)
+                        job.update(state='waiting',reason='pending checkpoints '+','.join(blocked))
+            if job['state']=='waiting' and job['attempts'] >= task['limit']:
                 job.update(state='blocked', reason='retry limit')
         return job
     raise ValueError('unknown operation')
@@ -426,13 +669,72 @@ def main():
             'expected checkout root')
     require(not a.database.resolve().is_relative_to(a.root.resolve()), 'external state required')
     req = read(a.request) if a.request else {}
+    if a.operation not in ('runtime','status'):
+        origin=git(a.root,'remote','get-url','origin')
+        local_trial=(Path(origin).is_absolute() and Path(origin).parent==a.root.parent
+                     and not (a.root/'Documentation/Development/Project.json').exists())
+        if not local_trial:
+            config=read(Path.home()/'.agents/GWF-01/current.json')
+            trusted=Path(config['foundation'])/'procedures'
+            require(Path(__file__).resolve()==(trusted/'gwf.py').resolve()
+                    and a.root.resolve() in [Path(p) for p in config['workers']]
+                    and a.database.resolve()==Path(config['database']) and a.database.is_file()
+                    and origin=='https://github.com/benci-magpoc/'+a.root.name+'.git',
+                    'use trusted installation and shared database')
+            check_pins({trusted/k:h.lower() for k,h in config['pins'].items()})
+            require(a.operation!='acquire','use begin')
+            if a.operation=='begin':
+                require(req['worker']==a.root.resolve().parent.name,'wrong worker')
     if a.operation == 'runtime':
         result = runtime(a.root)
     elif a.operation == 'publish':
         result = publish(a.root,req['origin'],req['branch'],req['expected'])
     else:
         state = State(a.database)
-        if a.operation == 'watch':
+        if a.operation in ('begin','resume','handoff'):
+            key=req['id']
+            require((a.root/'Documentation/Development/Project.json').is_file(), 'missing contract')
+            if a.operation in ('begin','resume'):
+                origin=git(a.root,'remote','get-url','origin')
+                require(origin=='https://github.com/benci-magpoc/'+a.root.name+'.git',
+                        'unverified project origin')
+                upstream=req['upstream']
+                git(a.root,'check-ref-format','refs/heads/'+upstream)
+                snapshot=state.apply(a.root,'status',{})
+                branch=git(a.root,'symbolic-ref','--short','HEAD')
+                if a.operation=='resume':
+                    row=snapshot['workers'][key]
+                    require(row['owner']==req['owner'] and Path(row['root'])==a.root.resolve()
+                            and row['repository']==origin and row['branch']==branch
+                            and row['upstream']==upstream,'wrong resume identity')
+                    check_pins(row['pins'])
+                else:
+                    row=req
+                    require(row.get('task')==key and key not in snapshot['workers'] and row['branch']==branch
+                            and row['owner']==ledger(a.root,key)['owner']
+                            and not any(Path(w['root'])==a.root.resolve() for w in snapshot['workers'].values()),
+                            'wrong assignment')
+                require(upstream in (row['branch'],row.get('parent'),row.get('production')),
+                        'unbound upstream')
+                private='refs/gwf/fetch/'+digest([str(a.root.resolve()),key,upstream,req['remote']])
+                git(a.root,'fetch','--no-prune','--no-auto-maintenance','--no-tags',
+                    '--no-write-fetch-head','--refmap=','origin','refs/heads/'+upstream+':'+private)
+                head=git(a.root,'rev-parse','--verify',private)
+                require(head==req['remote'], 'refresh assignment from fetched upstream')
+                git(a.root,'merge-base','--is-ancestor',head,'HEAD')
+            if a.operation=='begin':
+                require(req.get('plan') or req['branch'].startswith(('investigation/','hotfix/')),
+                        'plan required')
+                if req.get('plan'):
+                    route(req['branch'],req['parent'],None,req['parent'])
+                elif req['branch'].startswith('hotfix/'):
+                    require(upstream in ('main','master') and req.get('production')==upstream,
+                            'unverified production upstream')
+                state.apply(a.root,'acquire',req)
+            else:
+                state.apply(a.root,'check',req)
+            result=run_gate(a.root,a.database,key,'Handoff' if a.operation=='handoff' else 'Preflight')
+        elif a.operation == 'watch':
             for _ in range(60):
                 result = state.apply(a.root,'tick',req)
                 if result['state'] != 'waiting':
