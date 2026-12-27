@@ -70,7 +70,7 @@ def plan(cards):
 
 def check_pins(pins):
     for path, expected in pins.items():
-        require(sha(path) == expected, 'protected input changed ' + path)
+        require(sha(path) == expected, 'protected input changed ' + str(path))
 
 
 def ledger(root, key):

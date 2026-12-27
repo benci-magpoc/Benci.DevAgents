@@ -218,6 +218,18 @@ class Trial(unittest.TestCase):
         self.assertIsNone(self.call('next',target='development'))
         self.assertEqual(self.call('status')['queue']['A']['state'],'proof drift')
 
+    def test_ledger_pin_on_windows(self):
+        file='Documentation/Development/Evidence/Trial.json'
+        proof=dict(task='Trial',kind='sourceTest',revision=self.base,result='passed')
+        self.commit(self.root,file,json.dumps(proof))
+        record=dict(id='Trial',commits=[self.base],regression={},acceptance={},
+                    sourceTest=dict(status='passed',proof=dict(file=file,sha256=sha(self.root/file))))
+        self.commit(self.root,'Documentation/Development/Tasks/Trial.json',json.dumps(record))
+        self.assertEqual(api['ledger'](self.root,'Trial'),record)
+        (self.root/file).write_text('{}')
+        with self.assertRaisesRegex(ValueError,'protected input changed'):
+            api['ledger'](self.root,'Trial')
+
     def test_planning(self):
         card=dict(repository='a',milestone='m',owner='dev',interfaces=['i'],assets=['a'],
                   acceptance='test',tests=['unit'],reuse='existing')
