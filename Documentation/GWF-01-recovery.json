@@ -1,0 +1,15 @@
+{
+  "source": "codex/cda-02",
+  "revision": "d6135a0a1b7b45ff20578a2afa56ad99ea4c62be",
+  "dependency": "17904e9eb26975c443996ebc5045bf6fd11e802d",
+  "paths": {
+    "procedures/Test-DevelopmentContinuity.ps1": "fbcae88d5c94f06c152958de4eed1665229e7917",
+    "procedures/continuity/check.py": "6ad8a9406393ca3838b19bd3108780f2ecb3b9c5",
+    "procedures/continuity/ledger-v1.schema.json": "2c68b4571f9825fa67461178a70d7d6f8971e2ba",
+    "tests/test_concurrency.py": "81cf21c073b8572620ddf47d180ed79d5bb472a6",
+    "tests/test_continuity.py": "b54e7bb352d18ecebfbb0ad74366d206f70af62f",
+    "tests/test_protected_modifications.py": "e8560b88d26adcfb9c6671d391f256da1f362c05"
+  },
+  "scope": "Historical source recovery only. No acceptance or product integration. Private records and excluded inputs retained separately.",
+  "restore": "Fetch the named recovery ref. Inspect this commit and verify individual blob IDs before selective transfer."
+}
