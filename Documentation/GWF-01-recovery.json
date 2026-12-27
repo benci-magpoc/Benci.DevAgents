@@ -1,13 +1,18 @@
 {
-  "source": "codex/cda-02",
-  "revision": "d6135a0a1b7b45ff20578a2afa56ad99ea4c62be",
+  "source": "codex/foundation",
+  "revision": "de59b7cfc8b5aa7c1601ea22ae6f33362fc21bc0",
   "dependency": "17904e9eb26975c443996ebc5045bf6fd11e802d",
   "paths": {
+    "procedures/New-ValidationWorkspace.ps1": "4b34f744837ba8695667f92dc700890da478ecf0",
+    "procedures/Resolve-ValidationStorage.ps1": "574ed40404a7236e2a5c35e2bd55c3b588fd63a5",
     "procedures/Test-DevelopmentContinuity.ps1": "fbcae88d5c94f06c152958de4eed1665229e7917",
-    "procedures/continuity/check.py": "6ad8a9406393ca3838b19bd3108780f2ecb3b9c5",
+    "procedures/continuity/check.py": "4e08b932c5daa13408eafe615930bb04eca522ab",
     "procedures/continuity/ledger-v1.schema.json": "2c68b4571f9825fa67461178a70d7d6f8971e2ba",
+    "procedures/validation_storage.py": "f82588b2b642d896aba3709679663a1f76e3694b",
     "tests/test_concurrency.py": "81cf21c073b8572620ddf47d180ed79d5bb472a6",
     "tests/test_continuity.py": "b54e7bb352d18ecebfbb0ad74366d206f70af62f",
+    "tests/test_map01_preservation.py": "14a0e0fadaad05ae93a89aaf240339202143970f",
+    "tests/test_metadata.py": "5d01607f8ffa65bef1a14519dfcd04da6451bf58",
     "tests/test_protected_modifications.py": "e8560b88d26adcfb9c6671d391f256da1f362c05"
   },
   "scope": "Historical source recovery only. No acceptance or product integration. Private records and excluded inputs retained separately.",

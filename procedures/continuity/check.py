@@ -33,12 +33,12 @@ def decode(data):
     return json.loads(data, object_pairs_hook=unique)
 
 
-def git(*args, cwd=ROOT, boolean=False):
+def git(*args, cwd=ROOT, boolean=False, data=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     cmd = ["git", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
            "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
            "--literal-pathspecs", *args]
-    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True)
+    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, input=data)
     if boolean and proc.returncode in (0, 1):
         return proc.returncode == 0
     require(proc.returncode == 0, f"Git {args[0]} failed at {cwd}")
@@ -446,6 +446,80 @@ def committed_identity(row, identity, entry):
                 approvedBy=row["approvedBy"])
 
 
+# The reviewed record is shipped by the trusted validator, never by a project.
+# It has no wildcard or project-supplied opt-in. All normal reservations still apply.
+MAP01_REVIEW = "0fa51632b3e0aae88d5ed6db06ab7592fc432c1d4516314bf922c735f8d15b6e"
+write_review = {}
+source_parent = None
+
+
+def preserved_writes(tasks, config, dest):
+    if config["name"] != "RogueAndExile" or "MVR-08-10" not in tasks:
+        return {}, None
+    data = local("map01-preservation.json", Path(__file__).resolve().parent).read_bytes()
+    require(sha(data.replace(b"\r\n", b"\n")) == MAP01_REVIEW, "changed preservation authority")
+    review = decode(data)
+    key = review["task"]
+    task = tasks[key]
+    require((config["name"], config["anchor"], config["destination"]) ==
+            (review["repository"], review["anchor"], review["destination"]) and
+            all(task[k] == review[k] for k in ("branch", "owner")) and
+            task["id"] == key and records_only(review["baseline"], task["baseline"]),
+            "wrong preservation owner or baseline")
+    inventory = {item.get("branch"): item for item in worktrees() if item.get("branch")}
+    for field, ref in (("source", task["branch"]), ("root", config["destination"])):
+        require(Path(inventory["refs/heads/" + ref]["worktree"]).as_posix() == review[field],
+                "wrong preserved transfer checkout")
+    pins = tree(task["baseline"])
+    for row in review["local"] + review["committed"]:
+        name = row["path"]
+        require(name in task["paths"] and
+                pins.get(name) == ("100644", row.get("destinationBlob", row.get("production"))),
+                "unowned or changed transfer input " + name)
+        item = inventory["refs/heads/" + row["branch"]]
+        require(item["HEAD"] == row["head"] and Path(item["worktree"]).as_posix() == row["worktree"],
+                "moved preserved checkout " + name)
+        if "state" not in row:
+            require(tree(row["head"]).get(name) == ("100644", row["blob"]),
+                    "changed historical branch blob " + name)
+    # In the isolated source only, compare the index and working bytes of owned
+    # outputs against the source HEAD. All historical ledger files still use dest.
+    parent = None
+    if ROOT.as_posix() == review["source"] and SELECT == key:
+        parent = inventory["refs/heads/" + task["branch"]]["HEAD"]
+        require(ancestor(task["baseline"], parent), "wrong preservation source")
+    return review, parent
+
+
+def preserved_successor(key, task, path, tasks):
+    # A previously superseded task has an immutable lifecycle link. Only its
+    # explicitly reviewed file can have a separate, accepted content successor.
+    pin = write_review.get("historical", {}).get(key)
+    if pin and path in pin["paths"]:
+        require(task.get("supersededBy") == pin["successor"], "changed historical link")
+        return tasks[write_review["task"]]
+    return tasks.get(task.get("supersededBy"))
+
+
+def add_preservation_checks(approved, branches):
+    if not write_review:
+        return
+    key = write_review["task"]
+    for row in write_review["local"]:
+        token = (row["worktree"], row["path"], key)
+        require(token not in approved, "duplicate preservation claim")
+        approved[token] = row
+    for row in write_review["committed"]:
+        branches.add((key, "refs/heads/" + row["branch"], row["head"], row["path"]))
+
+
+def recheck_preservation():
+    for row in write_review.get("local", []):
+        require(sha(local(row["path"], Path(row["worktree"])).read_bytes()) == row["sha256"],
+                "historical bytes changed during inspection " + row["path"])
+
+
+
 def superseded_dependency(row, identity, task, saved, tasks, dest, outstanding, review):
     path = row["path"]
     base = identity["baseline"]
@@ -478,15 +552,19 @@ def superseded_dependency(row, identity, task, saved, tasks, dest, outstanding, 
     require(data == local(name).read_bytes() and proof["review"] == row and
             sha(base64.b64decode(proof["bytes"], validate=True)) == row["sha256"],
             "invalid preservation evidence " + path)
+    compare = dest
+    if source_parent and any(row["path"] == path for row in write_review["local"]):
+        compare = source_parent
     require(git("diff", "--cached", "--quiet", dest, "--", name, review,
-                LEDGER + "Tasks/" + key + ".json", path, boolean=True),
+                LEDGER + "Tasks/" + key + ".json", boolean=True) and
+            git("diff", "--cached", "--quiet", compare, "--", path, boolean=True),
             "staged supersession input " + path)
-    require(local(path).is_file() and git("diff", "--quiet", dest, "--", path, boolean=True),
+    require(local(path).is_file() and git("diff", "--quiet", compare, "--", path, boolean=True),
             "dirty supersession destination " + path)
 
     # Later changes to this input need a verified, explicitly linked successor.
     if tree(dest).get(path) != entry:
-        successor = tasks.get(task.get("supersededBy"))
+        successor = preserved_successor(key, task, path, tasks)
         require(task["implementation"] == "superseded" and successor and
                 successor["implementation"] == "implemented" and path in successor["paths"] and
                 successor["integration"]["status"] == "verified" and
@@ -784,6 +862,97 @@ def working_changes(root):
                                            "-uall", cwd=root) if row}
 
 
+def file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, getattr(info, "st_file_attributes", 0))
+
+
+def regular_snapshot(path):
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_ino and before.st_nlink == 1 and
+            not getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            "unverifiable file identity " + str(path))
+    data = path.read_bytes()
+    require(file_stamp(before) == file_stamp(path.lstat()) and len(data) == before.st_size,
+            "file changed during inspection, retry " + str(path))
+    return file_stamp(before), data
+
+
+def checkout(root, item, common):
+    top, shared, directory, index, head = lines(
+        "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+        "--git-dir", "--git-path", "index", "HEAD", cwd=root)
+    require(top == root.as_posix() and common == shared and head == item["HEAD"],
+            "unavailable worktree or changed HEAD " + str(root))
+    return dict(root=top, commonDir=shared, gitDir=directory, index=index, head=head)
+
+
+def index_snapshot(identity):
+    path = Path(identity["index"])
+    require(not os.path.lexists(str(path) + ".lock"), "index busy, retry " + str(path))
+    stamp, data = regular_snapshot(path)
+    return dict(indexStamp=stamp, indexSha256=sha(data))
+
+
+def metadata_proof(root, item, name, dest):
+    """Prove a porcelain ' M' is byte-identical. No EOL-only or filter waiver."""
+    entry = tree(item["HEAD"]).get(name)
+    if not entry or entry != tree(dest).get(name) or entry[0] not in ("100644", "100755"):
+        return None
+    mode, oid = entry
+    path = local(name, root)
+    if not path.is_file() or path.stat().st_nlink != 1:
+        return None
+    stamp, raw = regular_snapshot(path)
+    if (mode != "100644" if os.name == "nt" else
+            bool(stamp[2] & stat.S_IXUSR) != (mode == "100755")):
+        return None
+    # Fast rejection before querying Git for every real change. Also compare actual bytes.
+    digest = hashlib.new({40: "sha1", 64: "sha256"}[len(oid)])
+    digest.update(f"blob {len(raw)}\0".encode())
+    digest.update(raw)
+    if digest.hexdigest() != oid or raw != blob(item["HEAD"], name):
+        return None
+    if any(part not in os.listdir(parent) for parent, part in
+           zip(path.parents, reversed(name.split("/")))):
+        return None
+    branch = item.get("branch")
+    if not branch or lines("symbolic-ref", "HEAD", cwd=root) != [branch]:
+        return None
+    stage = git("ls-files", "--stage", "-v", "-z", "--", name, cwd=root)
+    if stage != f"H {mode} {oid} 0\t{name}\0".encode():
+        return None
+    keys = ("filter", "working-tree-encoding", "ident", "crlf", "text", "eol")
+    values = nul("check-attr", *keys, "--", name, cwd=root)
+    attrs = dict(zip(keys, values[2::3], strict=True))
+    if (values[::3] != [name] * len(keys) or values[1::3] != list(keys)
+            or any(attrs[k] != "unspecified" for k in keys[:4])
+            or attrs["text"] not in ("unspecified", "set", "unset", "auto")
+            or attrs["eol"] not in ("unspecified", "lf", "crlf")):
+        return None
+    config = {key: lines("config", "--default", "unspecified", "--get", "core." + key,
+                        cwd=root) for key in ("autocrlf", "eol", "safecrlf")}
+    normalized = git("hash-object", "--path=" + name, "--stdin", cwd=root,
+                     data=raw).decode().strip()
+    if normalized != oid:
+        return None
+    return dict(classification="verified-identical", path=name, reported=" M", branch=branch,
+                fileStamp=stamp, rawSha256=sha(raw), size=len(raw), normalized=normalized,
+                stage=0, mode=mode, indexBlob=oid, headBlob=oid, destinationBlob=oid,
+                destination=dest, attributes=attrs, config=config)
+
+
+def verify_observations(observations, dest, common):
+    for root, item, identity, reported, proofs in observations:
+        for proof in proofs:
+            require(metadata_proof(root, item, proof["path"], dest) == proof,
+                    "identical content changed during inspection, retry " + proof["path"])
+        require(working_changes(root) == reported and
+                (checkout(root, item, common) | index_snapshot(identity)) == identity,
+                "worktree or index changed during inspection, retry " + str(root))
+
+
+
 def verify_preserved(protected, dirty):
     for name, digest in protected.items():
         require(dirty.get(name) == " M", "expected unstaged tracked modification " + name)
@@ -798,16 +967,36 @@ def inspect_worktrees(focus, rules, reviews, dependencies, owners, branches, des
     folded = {p.casefold() for p in focus}
     checked = set()
     output = []
+    observations = []
+    common = lines("rev-parse", "--path-format=absolute", "--git-common-dir")[0]
     inventory = list(worktrees())
     for item in inventory:
         if "bare" in item:
             continue
         root = Path(item["worktree"])
-        require(root.is_dir() and git("rev-parse", "--show-toplevel", cwd=root).decode().strip()
-                == root.as_posix(), "unavailable worktree " + str(root))
-        dirty = working_changes(root)
+        identity = checkout(root, item, common)
+        identity.update(index_snapshot(identity))
+        reported = working_changes(root)
+        dirty = reported.copy()
+        proofs = []
+        # Keep literal states for ownership, immutable history and intake contracts.
+        reserved = {path for wt, path, _ in dependencies if wt == root.as_posix()}
+        reserved.update(path for _, ref, _, path in branches if ref == item.get("branch"))
         if root == ROOT:
-            destination_changes = dirty
+            reserved.update(protected)
+        if any(Path(row["worktree"]) == root for row in reviews.values()):
+            reserved.add("README.md")
+        for name, state in reported.items():
+            if (state != " M" or name in reserved or name.casefold().startswith(LEDGER.casefold())
+                    or (name.casefold() not in folded and not (root == ROOT and MODE == "closeout"))):
+                continue
+            proof = metadata_proof(root, item, name, dest)
+            if proof:
+                proofs.append(proof)
+                del dirty[name]
+        observations.append((root, item, identity, reported, proofs))
+        if root == ROOT:
+            destination_changes = reported
         parallel, allowed = ({}, set()) if root == ROOT else parallel_records(
             root, item, dirty, dest, config, tasks)
         for key, task in parallel.items():
@@ -819,7 +1008,8 @@ def inspect_worktrees(focus, rules, reviews, dependencies, owners, branches, des
                  and "refs/heads/" + t["branch"] == item.get("branch") for p in t["paths"]}
         unexpected = sorted(p for p in dirty if p not in owned and not p.startswith(LEDGER))
         output.append(dict(root=str(root), branch=item.get("branch", "detached"),
-                           head=item["HEAD"], changes=len(dirty),
+                           head=item["HEAD"], changes=len(dirty), reportedChanges=len(reported),
+                           verifiedIdentical=[identity | proof for proof in proofs],
                            parallelTasks=list(parallel.values()), outsideScope=len(unexpected),
                            examples=unexpected[:5],
                            overlap=sorted(p for p in dirty if p.casefold() in folded)))
@@ -905,7 +1095,7 @@ def inspect_worktrees(focus, rules, reviews, dependencies, owners, branches, des
                 path = TASKS + record["id"] + ".json"
                 require(decode(local(path, root).read_bytes()) == record,
                         "parallel registration changed during inspection, retry")
-    return output, destination_changes
+    return output, destination_changes, observations, common, inventory
 
 
 def receipt(task, field, revision, dest):
@@ -1171,14 +1361,17 @@ def main():
 
     focus = inputs(tasks[SELECT]) if SELECT else set().union(*(inputs(t) for t in tasks.values()))
     reviews = historical_reviews(tasks, dest, config["destination"])
+    global write_review, source_parent
+    write_review, source_parent = preserved_writes(tasks, config, dest)
     dependencies, branches = dependency_reviews(tasks, config, dest)
+    add_preservation_checks(dependencies, branches)
     owners = {}
     for key, task in tasks.items():
         if SELECT == key or not SELECT:
             for name in inputs(task):
                 owners.setdefault(name, set()).add(key)
     protected = protected_intake(tasks[SELECT], dest, config["anchor"]) if INTAKE else {}
-    active, changes = inspect_worktrees(focus, rules, reviews, dependencies, owners, branches,
+    active, changes, observations, common, inventory = inspect_worktrees(focus, rules, reviews, dependencies, owners, branches,
                                         dest, config, tasks, protected)
     if MODE == "preflight" and SELECT in reviews:
         require(any(w.get("reviewedHistory") == SELECT for w in active),
@@ -1205,7 +1398,11 @@ def main():
     require(git("rev-parse", "--verify", ref).decode().strip() == dest, "destination moved")
     for _, ref, tip, _ in branches:
         require(git("rev-parse", "--verify", ref).decode().strip() == tip, "preserved branch moved")
-    print(json.dumps(dict(mode=REQUEST, validator="CDA-02", allowed=not errors, project=config, destination=dest,
+    verify_observations(observations, dest, common)
+    recheck_preservation()
+    require(inventory == list(worktrees()), "worktree changed during inspection, retry")
+    print(json.dumps(dict(mode=REQUEST, validator="CDA-05",
+                          preservedWrites=write_review.get("task"), allowed=not errors, project=config, destination=dest,
                           protectedModifications=protected, reviewedBranches=sorted(branches),
                           worktrees=active, tasks=list(tasks.values()), risks=risks, errors=errors)))
     return int(bool(errors))
