@@ -1,0 +1,9 @@
+{
+  "ValidationRoot": "@VALIDATION_ROOT@",
+  "ArchiveRoot": "@ARCHIVE_ROOT@",
+  "LegacyRoots": [],
+  "AdvisoryGiB": 100,
+  "StrongGiB": 50,
+  "StopGiB": 25,
+  "ReserveGiB": 5
+}
