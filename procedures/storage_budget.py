@@ -182,6 +182,40 @@ def measure(run, seen):
     return totals, paid, held, live
 
 
+def capacity_file(path):
+    config = json.loads(Path(__file__).with_name("ValidationStorage.json").read_bytes())
+    if path.parent != Path(config["ValidationRoot"]) or not re.fullmatch("[0-9a-f]{32}", path.name):
+        raise ValueError("Primary grants only")
+    folder = Path(config["ManagementRoot"]) / "Capacity-v1"
+    for parent in reversed(folder.parents):
+        plain(parent)
+    return folder / (path.name + ".json")
+
+
+def checksum(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def retired(path, marker, digest):
+    try:
+        receipt = capacity_file(path)
+        plain(receipt.parent)
+        if plain(receipt).stat().st_nlink != 1 or receipt.stat().st_size > 16384:
+            return False
+        proof = json.loads(receipt.read_bytes())
+        intent = plain(receipt.with_suffix(".intent"))
+        return (intent.stat().st_nlink == 1 and intent.stat().st_size == 64
+                and intent.read_text() == proof.pop("checksum") == checksum(proof) and proof["policy"] == "capacity-v1"
+                and proof["run"] == path.name and proof["marker"] == digest
+                and proof["task"] == marker["Task"] and proof["owner"] == marker["Owner"]
+                and proof["peak"] == marker["EstimatedBytes"]
+                and proof["reason"] in ("released", "queued", "blocked", "withdrawn",
+                                        "reviewed", "cancelled", "abandoned")
+                and re.fullmatch("[0-9a-f]{64}", proof["basis"]) is not None)
+    except (OSError, TypeError, AttributeError, KeyError, ValueError):
+        return False  # Without a valid disposition, keep the full outstanding charge.
+
+
 def reservation(path, seen, usage=None, index=None):
     raw = plain(plain(path) / "ACTIVE.json").read_bytes()
     marker = json.loads(raw)
@@ -218,6 +252,15 @@ def reservation(path, seen, usage=None, index=None):
                 not proof["evidence"] or not re.fullmatch("[0-9a-f]{40}", proof["revision"])):
             raise ValueError(f"Unverified completion {path}")
         return None
+    if not uncertain and not live and retired(path, marker, digest):
+        return None  # Retained classes still count. The old run can no longer obtain Reuse.
+    # Interrupted issuance or damaged proof keeps the charge and blocks stale Reuse.
+    try:
+        certificate = capacity_file(path)
+        if os.path.lexists(certificate) or os.path.lexists(certificate.with_suffix(".intent")):
+            uncertain = True
+    except (OSError, ValueError, KeyError):
+        pass  # Nested roots have no independent disposition store.
     paid = min(peak, written) if managed else consumed(path, peak, seen, (index or {}).get(digest)) if peak else 0
     # Evidence-only workloads have no scratch grant. Project remains protected.
     grant = peak if managed and marker["OutputKind"] == "Project" else 0
@@ -247,6 +290,15 @@ if __name__ == "__main__":
     folder = Path(sys.argv[1])
     if sys.argv[2:] == ["--parent"]:
         row = reservation(folder, set())
+        if row and row["Uncertain"]:
+            row = None
+        # A descendant cannot renew partitions below a retired primary grant.
+        for parent in folder.parents:
+            if parent.parent.name == "CodexValidation" and re.fullmatch(r"[0-9a-f]{32}", parent.name):
+                ancestor = reservation(parent, set())
+                if not ancestor or ancestor["Uncertain"]:
+                    row = None
+                    break
         print(json.dumps(row))
     else:
         print(json.dumps(inventory(folder)))

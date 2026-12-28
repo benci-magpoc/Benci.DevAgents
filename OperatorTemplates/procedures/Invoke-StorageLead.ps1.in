@@ -42,6 +42,11 @@ if (Test-Path -LiteralPath $submit) {
 } elseif (!$marker.PSObject.Properties['AssignmentOwner']) {
     throw 'For legacy admissions use the original Evidence\submit.json'
 }
+$admission=[Threading.Mutex]::new($false,'Global\Benci.Validation.Admission')
+$held=$false
+try {
+try {$held=$admission.WaitOne(30000)} catch [Threading.AbandonedMutexException] {$held=$true}
+if (!$held) {throw 'Admission in progress'}
 $policy=& $resolve -Action Reuse -Root $Root -Run $run -TaskId $assignment.id -AssignmentOwner $assignment.owner -EstimatedBytes $marker.EstimatedBytes
 $launcher=Join-Path $HOME '.agents\GWF-01\Lead-@LEAD_REVISION@\Invoke-Lead.ps1'
 if ((Get-FileHash -LiteralPath $launcher).Hash -ne '@LEAD_SHA256@') {
@@ -59,5 +64,17 @@ if ($Root -ne (Get-Content "$PSScriptRoot\ValidationStorage.json" -Raw|ConvertFr
 if ($Operation -in 'submit','bind','resume','retry') {
     & "$PSScriptRoot\Invoke-ValidationStage.ps1" -Workspace $Workspace -TaskId $assignment.id -AssignmentOwner $assignment.owner 6>$null
 }
-& python -I -B -X utf8 "$PSScriptRoot\lead_session.py" $Repository $Operation $Request $hash
+$response=& python -I -B -X utf8 "$PSScriptRoot\lead_session.py" $Repository $Operation $Request $hash
 if ($LASTEXITCODE) {throw 'Preserve this assignment and inspect session status'}
+$response
+$outcome=$response | ConvertFrom-Json
+if ($outcome.state -in 'queued','blocked','withdrawn','ready','review','completed','proof-retained') {
+    try {
+        $sync=& "$PSScriptRoot\Sync-ValidationReservations.ps1" -Apply
+        if ($sync[$run] -like 'hold *') {Write-Warning "Retained capacity. $($sync[$run])"}
+    } catch {Write-Warning "Delivery recorded. Retry Sync-ValidationReservations. $_"}
+}
+} finally {
+    if ($held) {$admission.ReleaseMutex()}
+    $admission.Dispose()
+}

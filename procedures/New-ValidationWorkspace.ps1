@@ -53,6 +53,12 @@ try {
             $retry=@{Run=$AdmissionId;TaskId=$TaskId;AssignmentOwner=$AssignmentOwner}
         }
     }
+    $config = Get-Content "$PSScriptRoot\ValidationStorage.json" -Raw | ConvertFrom-Json
+    if (!$WhatIfPreference -and (!$Root -or $Root -eq $config.ValidationRoot)) {
+        try {
+            $null = & "$PSScriptRoot\Sync-ValidationReservations.ps1" -Apply
+        } catch {Write-Warning "Capacity retained for unresolved assignments. Retry Sync-ValidationReservations. $_"}
+    }
     $placement = & "$PSScriptRoot\Resolve-ValidationStorage.ps1" -Action Placement -Role $Role -Root $Root -EstimatedBytes $EstimatedBytes @retry
     if ($placement.Kind -notin 'Project','Evidence') {throw 'Select a validation or evidence workload'}
     $policy=$placement.Admission
@@ -82,7 +88,7 @@ try {
     }
 
     foreach ($entry in $policy.Reservations) {
-        if (($AssignmentOwner -or $entry.AssignmentOwner) -and $entry.Task -eq $TaskId -and $entry.Run -ne $AdmissionId) {
+        if ((!$policy.Partition -or $AssignmentOwner -or $entry.AssignmentOwner) -and $entry.Task -eq $TaskId -and $entry.Run -ne $AdmissionId) {
             throw 'Task already admitted. Recover its original run.'
         }
     }
@@ -104,6 +110,7 @@ try {
         FreeBytesBefore = $drive.AvailableFreeSpace
         InitialState = 'Active'
         Layout = 2
+        CapacityPolicy = 'capacity-v1'
         ScratchPolicy = 'reproducible-scratch-v1'
         InitialAllocatedBytes = 0
         Retention = @{
