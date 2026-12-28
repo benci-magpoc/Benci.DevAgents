@@ -1,0 +1,39 @@
+def dispatch(api, path, workers, op, req, *, recovery=None):
+    store = api["State"](path)
+    if op in ("bind","resume"):
+        # The installed checker reads the same registry. Do not hold a write transaction during it.
+        prior = store.apply(None, "status", {})
+        row = prior["lead"][req["id"]]
+        require(row["owner"] == req["owner"], "wrong gate owner")
+        if recovery is not None:
+            require(op == "bind", "bind only")
+            recovery.before(prior)
+        gate = api["run_gate"](Path(row["root"]), path, req["id"], "Preflight")
+        require(gate["destination"] == row["spec"]["base"], "destination drift")
+        req = dict(req, _gate=gate)
+        if recovery is not None:
+            recovery.challenge(gate)
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        last = store.db.execute("SELECT snapshot FROM events ORDER BY id DESC LIMIT 1").fetchone()
+        require(last, "empty registry")
+        state = json.loads(last[0])
+        if op == "status":
+            return view(state)
+        if op in ("bind","resume"):
+            key = req["id"]
+            require(state["workers"][key] == prior["workers"][key] and state["lead"][key] == row
+                    and state["workers"][key]["commit"] == api["git"](Path(row["root"]),"rev-parse","HEAD"),
+                    "gate raced")
+        if recovery is not None:
+            recovery.locked(state)
+        if op == "reconcile":
+            require(Path(req["worker"]) == workers[("Lead01","Benci.DevAgents")], "wrong Foundation worker")
+            result = reconcile_foundation(api,state,store.db,req)
+        else:
+            result = change(api, state, workers, op, req)
+        if recovery is not None:
+            recovery.confirm(result)
+        store.db.execute("INSERT INTO events(at,action,snapshot) VALUES(?,?,?)",
+                         (time.time(), "lead-"+op, json.dumps(state)))
+        return result

@@ -2,10 +2,11 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Repository,
-    [Parameter(Mandatory)][ValidateSet('submit','bind','retry','resume','result')][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet('submit','bind','retry','resume','result','reconcile-bind','attest-bind')][string]$Operation,
     [Parameter(Mandatory)][string]$Request,
     [Parameter(Mandatory)][string]$Workspace,
     [string]$Root,
+    [ValidatePattern('^[a-f0-9]{32}$')][string]$Challenge,
     [switch]$CheckOnly
 )
 Set-StrictMode -Version Latest
@@ -42,6 +43,16 @@ if (Test-Path -LiteralPath $submit) {
 } elseif (!$marker.PSObject.Properties['AssignmentOwner']) {
     throw 'For legacy admissions use the original Evidence\submit.json'
 }
+# The original worker answers the post-gate challenge without taking an admission lock.
+if ($Operation -eq 'attest-bind') {
+    if (!$Challenge -or $CheckOnly -or $Repository -ne (Get-Location).Path -or $marker.Layout -ne 2) {
+        throw 'Live assigned worker cwd and fresh challenge required'
+    }
+    & python -I -B -X utf8 "$PSScriptRoot\owner_bind.py" $Request $Challenge
+    if ($LASTEXITCODE) {throw 'Worker attestation failed. Check Lead status.'}
+    return
+}
+if ($Challenge) {throw 'Challenge only applies to worker attestation'}
 $admission=[Threading.Mutex]::new($false,'Global\Benci.Validation.Admission')
 $held=$false
 try {
@@ -61,8 +72,14 @@ if (!$marker.PSObject.Properties['Layout']) {
 if ($Root -ne (Get-Content "$PSScriptRoot\ValidationStorage.json" -Raw|ConvertFrom-Json).ValidationRoot) {
     throw 'Shared assignments require primary admission'
 }
-if ($Operation -in 'submit','bind','resume','retry') {
+if ($Operation -in 'submit','bind','resume','retry','reconcile-bind') {
     & "$PSScriptRoot\Invoke-ValidationStage.ps1" -Workspace $Workspace -TaskId $assignment.id -AssignmentOwner $assignment.owner 6>$null
+}
+if ($Operation -eq 'reconcile-bind') {
+    if ($Repository -ne (Get-Location).Path -or $marker.Layout -ne 2) {throw 'Layout 2 Lead cwd required'}
+    # Recheck storage after Preflight. Never hold global admission across a human response.
+    $admission.ReleaseMutex()
+    $held=$false
 }
 $response=& python -I -B -X utf8 "$PSScriptRoot\lead_session.py" $Repository $Operation $Request $hash
 if ($LASTEXITCODE) {throw 'Preserve this assignment and inspect session status'}

@@ -1,0 +1,197 @@
+"""Synthetic D registry. Never open a shared database or run a real game gate."""
+from copy import deepcopy
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import subprocess
+import time
+from unittest.mock import patch
+from uuid import uuid4
+
+proc = Path(__file__).resolve().parents[1]/"procedures"
+sys.path.insert(0, str(proc))
+import gwf
+import gwf_lead as lead
+import lead_session
+import owner_bind as bind
+
+area = bind.plain(Path(sys.argv[1]))
+assert __debug__ and area.drive == "D:" and area.name == "Project"
+assert json.loads((area.parent/"ACTIVE.json").read_bytes())["Task"] == "GWF-03G-BIND"
+assert sha256((proc/"gwf_lead.py").read_text().encode()).hexdigest() in (proc/"owner_bind.py").read_text()
+root = area/uuid4().hex
+root.mkdir()
+os.chdir(root)
+
+
+def denied(fn):
+    try:
+        fn()
+    except (KeyError, ValueError, OSError, EOFError, TimeoutError, RuntimeError):
+        return
+    raise AssertionError("unexpected acceptance")
+
+
+def fixture(key):
+    site = root/uuid4().hex
+    site.mkdir()
+    ev = site/"Evidence"
+    ev.mkdir()
+    path = ev/"bind.json"
+    req = dict(id=key, role="Developer01", workspace=str(root), head="a"*40, owner="original",
+               branch="feature/demo", started="start", execution="agent", next="test")
+    spec = dict(branch=req["branch"], paths=["test"], inputs=[], pins={}, base="b"*40, repository="repo")
+    row = dict(id=key, state="reserved", at=time.time()-500, spec=spec, owner=req["owner"],
+               root=str(root), worker=req["role"])
+    worker = dict(task=key, owner=req["owner"], base=req["head"], commit=req["head"], pins={},
+                  worker=req["role"], root=str(root), recovery=str(ev), repository="repo",
+                  changes=[], paths=spec["paths"], branch=req["branch"])
+    state = dict(workers={key: worker}, lead={key: row}, sync={}, queue={}, handoffs={})
+    files = [path, ev/"begin.json", ev/"submit.json", ev/"preflight.json", site/"ACTIVE.json"]
+    for f in files:
+        f.write_text(json.dumps(req) if f == path else "{}")
+    pins = [sha256(f.read_bytes()).hexdigest() for f in files]
+    bind.CARDS[key] = (site.name, "synthetic", sha256(json.dumps([row, worker], sort_keys=True).encode()).hexdigest(), *pins)
+    return path, req, state
+
+
+def record(db, state):
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO events(at,action,snapshot) VALUES(?,?,?)", (time.time(), "fixture", json.dumps(state)))
+
+
+def run(key, scenario):
+    path, req, state = fixture(key)
+    db = path.parents[1]/"isolated.db"
+    store = gwf.State(db)
+    record(db, state)
+    lead_api = dict(vars(lead), instructions=lambda *a: {"test":"digest"},
+                    manifest=lambda *a: dict(status="", head=req["head"]))
+    def gate(*args):
+        if scenario == "preflight":
+            raise ValueError("gate refused")
+        if scenario == "race":
+            rival = deepcopy(state)
+            rival["workers"][key]["owner"] = "competitor"
+            record(db, rival)
+        if scenario == "sync":
+            rival = deepcopy(state)
+            rival["sync"][key] = {"pending":True}
+            record(db, rival)
+        if scenario == "proof":
+            (path.parent/"preflight.json").write_text("drift")
+        if scenario == "dirty":
+            lead_api["manifest"] = lambda *a: dict(status="modified", head=req["head"])
+        if scenario == "slow":
+            clock[0] += 326
+        return dict(mode="Preflight", validator="GWF-01", destination="b"*40)
+    api = dict(State=gwf.State, git=lambda root, *a: req["branch"] if a[0]=="branch" else req["head"],
+               ledger=lambda *a: {"baseline":"b"*40}, run_gate=gate, check_pins=gwf.check_pins)
+    guard = bind.Guard(path, req, api, lead_api)
+    clock = [time.time()]
+    def preserve(*args):
+        if scenario == "historical" and guard.pipe:
+            raise ValueError("changed historical inputs")
+    def dispatch():
+        return lead.dispatch(api, db, {}, "bind", req, recovery=guard)
+    def ping(*args):
+        if scenario == "dead":
+            raise ValueError("lost after Preflight")
+    def connect(*args):
+        if scenario == "absent":
+            raise TimeoutError()
+        return object()
+    def capacity(*args, **kwargs):
+        if scenario == "full":
+            raise RuntimeError("no capacity")
+    with patch.object(bind, "preserved", preserve), patch.object(bind, "connect", connect), patch.object(bind, "ping", ping), \
+            patch.object(bind.subprocess, "run", capacity), patch.object(time,"time",lambda:clock[0]):
+        if scenario == "slow":
+            result = dispatch()
+            assert result["state"] == "running" and result["at"] == clock[0]
+            assert not lead.view(store.apply(None,"status",{}))["requests"][key]["stale"]
+            denied(dispatch)
+        else:
+            denied(dispatch)
+    assert store.db.execute("select count(*) from events where action='lead-bind'").fetchone()[0] == int(scenario == "slow")
+    store.db.close()
+
+
+def transport(key):
+    path, req, state = fixture(key)
+    def notify(*args, **kwargs):
+        assert args[1] == key
+        # A second synthetic process answers from the disposable cwd.
+        code = """
+import sys, pathlib, json
+sys.path.insert(0,sys.argv[1])
+import owner_bind as m
+m.ROOT=pathlib.Path.cwd()
+m.CARDS=json.loads(sys.argv[2])
+m.answer(pathlib.Path(sys.argv[3]),sys.argv[4])
+"""
+        workers.append(subprocess.Popen([sys.executable, "-I", "-B", "-c", code, str(proc),
+                                         json.dumps({key:bind.CARDS[key]}), str(path), args[2]],
+                                         env=dict(os.environ, CODEX_THREAD_ID="synthetic")))
+    workers = []
+    with patch.object(bind, "print", notify, create=True):
+        with bind.connect(req) as server:
+            bind.ping(server, req)
+            server.send_bytes(b"recorded")
+        assert workers[0].wait(timeout=15) == 0
+    denied(lambda: bind.identity(req))
+    denied(lambda: bind.address("old"))
+    denied(lambda: lead_session.session("bind",path,lambda op:lead.view(state)))
+    denied(lambda: bind.request(path.parent/"begin.json"))
+    print("PASS cross-process Windows pipe two live challenge responses, wrong worker, bad token, ordinary stale refusal")
+
+
+def preservation(key):
+    path, req, state = fixture(key)
+    spec = state["lead"][key]["spec"]
+    name = "read.cs"
+    spec["inputs"] = [name]
+    writer = state["workers"][key]
+    writer.update(production="base", parent="milestone", branch="demo")
+    mirror = path.parent/name
+    mirror.write_bytes(b"history")
+    folder = path.parents[1]
+    (folder/name).write_bytes(b"history")
+    row = dict(path=name, copy=str(mirror), root=str(folder), head="old", branch="past", state="??",
+               index="", sha256=sha256(b"history").hexdigest())
+    ref = "refs/heads/prior"
+    refs = {ref:"approved", "refs/heads/base":spec["base"], "refs/heads/milestone":spec["base"],
+            "refs/heads/demo":writer["commit"]}
+    def git(folder, command, *args):
+        return {"remote":"repo", "for-each-ref":"\n".join(k+" "+v for k,v in refs.items()),
+                "branch":"past", "rev-parse":"old" if args[0]=="HEAD" else str(path.parent/"no.lock"),
+                "ls-files":"", "status":"?? "+name}[command]
+    history = bind.runpy.run_path(str(proc/"continuity/feature_history.py"))
+    history.update(REVIEWED_READS=dict(rows=[]), R1_PRESERVATION={key:dict(rows=[row],refs={ref:{"head":"approved"}})},
+                   match=lambda *a:None)
+    def check():
+        bind.preserved(dict(git=git,ledger=lambda *a:dict.fromkeys(("id","owner","branch","baseline","paths","requires"))),
+                       history, state, key)
+    check()
+    mirror.write_bytes(b"other")
+    denied(check)
+    mirror.write_bytes(b"history")
+    refs[ref] = "moved"
+    denied(check)
+    refs[ref] = "approved"
+    state["workers"]["competitor"] = dict(repository="repo",root=str(folder),paths=[name])
+    denied(check)
+    print("PASS changed mirror, moved historical ref, competing writer")
+
+
+with patch.object(bind, "ROOT", root), patch.object(bind, "installed", return_value=({},proc)), patch.object(lead,"instructions",lambda *a: {"test":"digest"}), \
+        patch.dict(bind.CARDS, {}):
+    for key in list(bind.CARDS):
+        for scenario in ("slow","historical","race","sync","preflight","dirty","proof","dead","absent","full"):
+            run(key, scenario)
+        print("PASS", key, "isolated 326s simulated gate, duplicate, race, sync, gate, checkout, proof, lost client, absence and capacity refusal")
+        transport(key)
+        preservation(key)

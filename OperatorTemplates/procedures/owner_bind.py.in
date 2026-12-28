@@ -1,0 +1,259 @@
+"""One-use original-owner recovery for two exact, unbound R1 registrations."""
+import ctypes
+from hashlib import sha256
+import json
+from multiprocessing.connection import Client, Listener
+import os
+from pathlib import Path
+from queue import Queue
+import re
+import runpy
+import secrets
+import subprocess
+import sys
+from threading import Thread
+import time
+
+HERE = Path(__file__).parent
+LEAD = "@LEAD_THREAD@"
+POINTER = Path.home()/".agents/GWF-01/current.json"
+ROOT = Path(r"@VALIDATION_ROOT@")
+CARDS = {
+    "@CARD_1_TASK@": (
+        "@CARD_1_RUN@", "@CARD_1_THREAD@",
+        "@CARD_1_RESERVATION_SHA256@",
+        "@CARD_1_BIND_SHA256@",
+        "@CARD_1_BEGIN_SHA256@",
+        "@CARD_1_SUBMIT_SHA256@",
+        "@CARD_1_PREFLIGHT_SHA256@",
+        "@CARD_1_MARKER_SHA256@"),
+    "@CARD_2_TASK@": (
+        "@CARD_2_RUN@", "@CARD_2_THREAD@",
+        "@CARD_2_RESERVATION_SHA256@",
+        "@CARD_2_BIND_SHA256@",
+        "@CARD_2_BEGIN_SHA256@",
+        "@CARD_2_SUBMIT_SHA256@",
+        "@CARD_2_PREFLIGHT_SHA256@",
+        "@CARD_2_MARKER_SHA256@"),
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def plain(path):
+    require(path.is_absolute() and ".." not in path.parts and path.resolve(strict=True) == path
+            and not any(p.lstat().st_file_attributes & 1024 for p in (path, *path.parents)), "linked path")
+    return path
+
+
+def checked(path, digest):
+    data = plain(path).read_bytes()
+    require(sha256(data).hexdigest() == digest, "changed " + path.name)
+    return data
+
+
+def request(path):
+    key = json.loads(plain(path).read_bytes())["id"]
+    run, _, _, *pins = CARDS[key]
+    root = ROOT/run
+    evidence = root/"Evidence"
+    require(path == evidence/"bind.json" and not (root/"COMPLETE.json").exists(), "original active run")
+    files = [path, evidence/"begin.json", evidence/"submit.json", evidence/"preflight.json", root/"ACTIVE.json"]
+    return json.loads([checked(file, pin) for file, pin in zip(files, pins, strict=True)][0])
+
+
+def installed():
+    config = json.loads(checked(POINTER, "@POINTER_SHA256@"))
+    trusted = Path(config["foundation"])/"procedures"
+    for name, digest in config["pins"].items():
+        checked(trusted/name, digest)
+    return config, trusted
+
+
+def address(token):
+    require(re.fullmatch("[0-9a-f]{32}", token), "challenge format")
+    return r"\\.\pipe\GWF-03G-" + token
+
+
+def identity(req):
+    thread = os.environ.get("CODEX_THREAD_ID")
+    require(thread == CARDS[req["id"]][1] and plain(Path.cwd()) == Path(req["workspace"]), "worker identity")
+    return [thread, req["execution"], req["started"], req["id"], req["workspace"]]
+
+
+def answer(path, token):
+    # Original worker, invoked only after Lead reports the one-use challenge.
+    req = request(path)
+    proof = identity(req)
+    with Client(address(token), family="AF_PIPE") as pipe:
+        for _ in range(2):
+            require(pipe.poll(75), "challenge expired")
+            nonce = pipe.recv_bytes(32)
+            require(len(nonce) == 32 and request(path) == req and identity(req) == proof, "worker drift")
+            pipe.send_bytes(nonce + json.dumps(proof + [os.getpid()]).encode())
+        require(pipe.poll(15) and pipe.recv_bytes(16) == b"recorded", "check registered outcome")
+
+
+def ping(pipe, req):
+    nonce = secrets.token_bytes(32)
+    pipe.send_bytes(nonce)
+    require(pipe.poll(5), "no live worker")
+    response = pipe.recv_bytes(2048)
+    pid = ctypes.c_ulong()
+    require(ctypes.windll.kernel32.GetNamedPipeClientProcessId(
+        ctypes.c_void_p(pipe.fileno()), ctypes.byref(pid)), "worker disconnected")
+    expected = [CARDS[req["id"]][1], req["execution"], req["started"], req["id"], req["workspace"], pid.value]
+    require(response == nonce + json.dumps(expected).encode(), "wrong live execution")
+
+
+def connect(req):
+    token = secrets.token_hex(16)
+    waiting = Queue()
+    with Listener(address(token), family="AF_PIPE") as listener:
+        Thread(target=lambda: waiting.put(listener.accept()), daemon=True).start()
+        print("GWF-03G worker challenge", req["id"], token, flush=True, file=sys.stderr)
+        pipe = waiting.get(timeout=180)
+    ping(pipe, req)
+    return pipe
+
+
+def preserved(api, history, state, key):
+    worker = state["workers"][key]
+    root = Path(worker["root"])
+    spec = state["lead"][key]["spec"]
+    rule = history["R1_PRESERVATION"][key]
+    rows = history["REVIEWED_READS"]["rows"] + rule["rows"]
+    git = api["git"]
+    require(git(root, "remote", "get-url", "origin") == spec["repository"], "remote drift")
+    refs = {ref: item["head"] for ref, item in rule["refs"].items()}
+    refs.update({"refs/heads/"+worker[name]: spec["base"] for name in ("parent", "production")})
+    refs["refs/heads/"+worker["branch"]] = worker["commit"]
+    actual = git(root, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", *refs)
+    require(sorted(line.rstrip() for line in actual.splitlines()) ==
+            sorted(ref+" "+oid for ref, oid in refs.items()), "registered or historical ref drift")
+    # Match all read/write paths against current competing claims, including Traversal.
+    task = api["ledger"](root, key)
+    identity = {k: task[k] for k in ("id", "owner", "branch", "baseline", "paths", "requires")}
+    history["match"](dict(identity=identity, rows=rows, refs=rule["refs"]), task, worker, spec["base"], state)
+    scope = {p.casefold() for p in spec["paths"] + spec["inputs"]}
+    for other, w in state["workers"].items():
+        if other != key and w["repository"].casefold() == worker["repository"].casefold():
+            require(Path(w["root"]) != root and not history["intersects"](scope, w["paths"]), "competing writer")
+    for other, r in state["lead"].items():
+        if (other != key and r.get("root") and r["state"] not in ("completed", "withdrawn", "proof-retained")
+                and r["spec"]["repository"].casefold() == worker["repository"].casefold()):
+            require(not history["intersects"](scope, r["spec"]["paths"]), "competing reservation")
+    for folder in {Path(r["root"]) for r in rows}:
+        group = [r for r in rows if Path(r["root"]) == folder]
+        names = [r["path"] for r in group]
+        head = git(folder, "rev-parse", "HEAD")
+        branch = git(folder, "branch", "--show-current")
+        lock = git(folder, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
+        require(not Path(lock).exists() and all((r["head"],r["branch"]) == (head,branch) for r in group),
+                "historical checkout moved")
+        require(sorted(git(folder,"ls-files","--stage","--",*names).splitlines()) ==
+                sorted(r["index"] for r in group if r["index"]), "historical index drift")
+        # The installed git helper strips the first porcelain status space.
+        status = git(folder,"status","--porcelain=v1","--",*names)
+        require(status == "\n".join(sorted((r["state"]+" "+r["path"] for r in group),
+                                           key=lambda line: (line.startswith("??"),line[3:]))).strip(),
+                "historical status drift")
+        for r in group:
+            checked(folder/r["path"], r["sha256"])
+            checked(Path(r["copy"]), r["sha256"])
+
+
+class Guard:
+    pipe = None
+
+    def __init__(self, path, req, api, lead):
+        self.path, self.req, self.api, self.lead = path, req, api, lead
+        self.key = req["id"]
+        self.root = Path(req["workspace"])
+
+    def check(self, state):
+        key = self.key
+        row, worker = state["lead"][key], state["workers"][key]
+        require(sha256(json.dumps([row, worker], sort_keys=True).encode()).hexdigest() == CARDS[key][2]
+                and row["state"] == "reserved" and not row.get("execution") and time.time()-row["at"] > 300
+                and worker["owner"] == row["owner"] == self.req["owner"] and not worker.get("frozen")
+                and worker["base"] == worker["commit"] == self.req["head"] and not worker["changes"]
+                and Path(worker["recovery"]) == self.path.parent
+                and all(key not in state.get(table, {}) for table in ("sync", "queue", "handoffs"))
+                and not any(r.get("execution") == self.req["execution"] for r in state["lead"].values()),
+                "changed reservation or existing execution")
+        self.spec = row["spec"]
+        _, trusted = installed()
+        history = runpy.run_path(str(trusted/"continuity/feature_history.py"))
+        preserved(self.api, history, state, key)
+        self.manifest()
+
+    def manifest(self):
+        installed()
+        require(request(self.path) == self.req, "request changed")
+        view = self.lead["manifest"](self.api, plain(self.root), self.spec)
+        require(not view["status"] and view["head"] == self.req["head"]
+                and self.api["git"](self.root, "branch", "--show-current") == self.req["branch"],
+                "checkout drift")
+        inputs = (view, self.lead["instructions"](self.api, self.root, self.spec["paths"]))
+        require(getattr(self, "inputs", inputs) == inputs, "inputs changed during gate")
+        self.inputs = inputs
+
+    def before(self, state):
+        self.check(state)
+
+    def challenge(self, gate):
+        require(gate["mode"] == "Preflight" and gate["validator"] == "GWF-01"
+                and gate["destination"] == self.spec["base"], "installed Preflight required")
+        self.manifest()
+        self.pipe = connect(self.req)
+        self.deadline = time.monotonic() + 60
+        # Repeat the standard Layout 2 check before taking the registry writer.
+        subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(HERE/"Invoke-ValidationStage.ps1"),
+                        "-Workspace", str(self.path.parents[1]), "-TaskId", self.key,
+                        "-AssignmentOwner", self.req["owner"]], stdout=subprocess.DEVNULL, timeout=45, check=True)
+
+    def locked(self, state):
+        self.check(state)
+
+    def confirm(self, row):
+        require(row["state"] == "running" and row["execution"] == self.req["execution"]
+                and row["started"] == self.req["started"] and row["instructions"] == self.inputs[1],
+                "binding drift")
+        ping(self.pipe, self.req)
+        require(time.monotonic() < self.deadline, "expired worker confirmation")
+
+
+def recover(repo, path, expected, invoke):
+    req = request(path)
+    require(expected == CARDS[req["id"]][3] and os.environ.get("CODEX_THREAD_ID") == LEAD
+            and not any(k in os.environ for k in ("GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_COMMON_DIR")),
+            "original Lead execution required")
+    config, trusted = installed()
+    workers = {(p.parent.name, p.name): plain(p) for p in map(Path, config["workers"])}
+    require(plain(Path.cwd()) == repo == workers["Lead01", "@PRESERVATION_PROJECT@"]
+            and workers[req["role"], "@PRESERVATION_PROJECT@"] == Path(req["workspace"]), "registered roots required")
+    status = invoke(repo, "status")["requests"][req["id"]]
+    require(status["stale"] and status["state"] == "reserved", "inspect existing assignment")
+    api = runpy.run_path(str(trusted/"gwf.py"))
+    module = plain(HERE/"gwf_lead.py")
+    require(sha256(module.read_text(encoding="utf8").encode()).hexdigest() ==
+            "@DISPATCHER_SHA256@", "controller drift")
+    lead = runpy.run_path(str(module))
+    guard = Guard(path, req, api, lead)
+    try:
+        result = lead["dispatch"](api, plain(Path(config["database"])), workers, "bind", req, recovery=guard)
+        guard.pipe.send_bytes(b"recorded")
+    finally:
+        if guard.pipe:
+            guard.pipe.close()
+    current = invoke(repo, "status")["requests"][req["id"]]
+    require(not current.pop("stale") and current == result, "inspect recorded bind before dispatch")
+    return result
+
+
+if __name__ == "__main__":
+    answer(Path(sys.argv[1]), sys.argv[2])

@@ -1,4 +1,4 @@
-"""Session adapter. Only the pinned launcher mutates the shared event stream."""
+"""Session adapter. Ordinary work uses the pinned launcher. R1 recovery uses the reviewed guarded dispatcher."""
 import hashlib
 import json
 from pathlib import Path
@@ -172,8 +172,13 @@ def session(op, path, call, expected=None):
 
 if __name__ == "__main__":
     repo, operation, *args = sys.argv[1:]
-    require(operation in ("submit","retry","bind","resume","result","status"), "unknown operation")
+    require(operation in ("submit","retry","bind","resume","result","status","reconcile-bind"), "unknown operation")
     if operation != "status":
         require(len(args) == 2, "use Invoke-StorageLead.ps1")
+    if operation == "reconcile-bind":
+        # Keep the ordinary stale refusal intact. This independent gate is single-use.
+        adapter = runpy.run_path(str(Path(__file__).with_name("owner_bind.py")))
+        print(json.dumps(adapter["recover"](Path(repo), Path(args[0]), args[1].lower(), invoke)))
+        sys.exit(0)
     print(json.dumps(session(operation, Path(args[0]) if args else None,
                              lambda *a: invoke(repo, *a), args[1].lower() if args else None)))
