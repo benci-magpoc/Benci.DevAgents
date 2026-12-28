@@ -1,9 +1,57 @@
 {
   "ValidationRoot": "@VALIDATION_ROOT@",
   "ArchiveRoot": "@ARCHIVE_ROOT@",
+  "ManagementRoot": "@MANAGEMENT_ROOT@",
+  "RecoveryRoot": "@RECOVERY_ROOT@",
+  "ActiveWorkersRoot": "@WORKERS_ROOT@",
   "LegacyRoots": [],
+  "OptionalLegacyRoots": [],
+  "History": {},
+  "Placement": {
+    "Project": [
+      "Validation",
+      "Simulation",
+      "GameplayQA",
+      "WindowsBuild",
+      "AndroidBuild",
+      "Temporary",
+      "Intermediate",
+      "InactiveWorkspace",
+      "RetainedCache"
+    ],
+    "Evidence": [
+      "Evidence",
+      "Capture",
+      "Recording",
+      "ReviewPackage"
+    ],
+    "ArchiveRoot": [
+      "Archive",
+      "SourceArtwork",
+      "History"
+    ],
+    "ManagementRoot": [
+      "Inventory"
+    ],
+    "RecoveryRoot": [
+      "Recovery"
+    ],
+    "ActiveWorkersRoot": [
+      "Lead01",
+      "Developer01",
+      "Developer02",
+      "Artist01"
+    ]
+  },
+  "ReviewAfterDays": 30,
   "AdvisoryGiB": 100,
   "StrongGiB": 50,
   "StopGiB": 25,
-  "ReserveGiB": 5
+  "ReserveGiB": 5,
+  "ManagedReserveGiB": 40,
+  "ScratchGiB": 100,
+  "WarnPercent": 75,
+  "ReviewPercent": 85,
+  "BuildWarningGiB": 20,
+  "ArchiveWarningGiB": 150
 }

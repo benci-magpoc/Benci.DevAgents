@@ -1,0 +1,63 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Repository,
+    [Parameter(Mandatory)][ValidateSet('submit','bind','retry','resume','result')][string]$Operation,
+    [Parameter(Mandatory)][string]$Request,
+    [Parameter(Mandatory)][string]$Workspace,
+    [string]$Root,
+    [switch]$CheckOnly
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+$resolve = Join-Path $PSScriptRoot 'Resolve-ValidationStorage.ps1'
+if (![IO.Path]::IsPathFullyQualified($Workspace) -or ![IO.Path]::IsPathFullyQualified($Request)) {
+    throw 'Absolute assignment and workspace required'
+}
+$run=Split-Path -Leaf $Workspace
+if (!$Root) {$Root=(Get-Content "$PSScriptRoot\ValidationStorage.json" -Raw | ConvertFrom-Json).ValidationRoot}
+$existing=& $resolve -Action Recover -Run $run -Root $Root
+if ($existing.Workspace -ne $Workspace -or (Test-Path -LiteralPath "$Workspace\COMPLETE.json")) {
+    throw 'Active admission required'
+}
+$marker=Get-Content -LiteralPath $existing.Record -Raw | ConvertFrom-Json
+$hash=(Get-FileHash -LiteralPath $Request).Hash
+$assignment=Get-Content -LiteralPath $Request -Raw | ConvertFrom-Json
+if ($marker.Task -cne $assignment.id -or $marker.EstimatedBytes -le 0 -or
+    $marker.ValidationRoot -ne $Root -or $marker.Owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name) {
+    throw 'Admission identity mismatch'
+}
+if ((Get-Item -LiteralPath $Request).Directory.FullName -ne $existing.Evidence -or
+    (Get-Item -LiteralPath $Request).LinkType -or $marker.CleanupAuthorized) {
+    throw 'Use an ordinary request directly in admitted Evidence'
+}
+if (!$assignment.owner) {throw 'Missing assignment owner'}
+$submit=Join-Path $existing.Evidence 'submit.json'
+if (Test-Path -LiteralPath $submit) {
+    if ((Get-Item -LiteralPath $submit).LinkType) {throw 'Linked submission'}
+    $original=Get-Content -LiteralPath $submit -Raw | ConvertFrom-Json
+    if ($original.id -cne $assignment.id -or $original.owner -cne $assignment.owner) {
+        throw 'Submission owner changed'
+    }
+} elseif (!$marker.PSObject.Properties['AssignmentOwner']) {
+    throw 'For legacy admissions use the original Evidence\submit.json'
+}
+$policy=& $resolve -Action Reuse -Root $Root -Run $run -TaskId $assignment.id -AssignmentOwner $assignment.owner -EstimatedBytes $marker.EstimatedBytes
+$launcher=Join-Path $HOME '.agents\GWF-01\Lead-@LEAD_REVISION@\Invoke-Lead.ps1'
+if ((Get-FileHash -LiteralPath $launcher).Hash -ne '@LEAD_SHA256@') {
+    throw 'Review changed Lead01 launcher'
+}
+if ($CheckOnly) {return [pscustomobject]@{Task=$marker.Task;Run=$run;StorageOnly=$true;Owner=$assignment.owner;RemainingBytes=$policy.OwnRemainingBytes;AdditionalBytes=$policy.AdditionalBytes}}
+if (!$marker.PSObject.Properties['Layout']) {
+    if ($Operation -notin 'submit','bind') {throw 'Keep the original launcher for legacy work'}
+    & $launcher -Repository $Repository -Operation $Operation -Request $Request
+    return
+}
+if ($Root -ne (Get-Content "$PSScriptRoot\ValidationStorage.json" -Raw|ConvertFrom-Json).ValidationRoot) {
+    throw 'Shared assignments require primary admission'
+}
+if ($Operation -in 'submit','bind','resume','retry') {
+    & "$PSScriptRoot\Invoke-ValidationStage.ps1" -Workspace $Workspace -TaskId $assignment.id -AssignmentOwner $assignment.owner 6>$null
+}
+& python -I -B -X utf8 "$PSScriptRoot\lead_session.py" $Repository $Operation $Request $hash
+if ($LASTEXITCODE) {throw 'Preserve this assignment and inspect session status'}

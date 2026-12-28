@@ -1,0 +1,179 @@
+"""Session adapter. Only the pinned launcher mutates the shared event stream."""
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+LAUNCHER = Path.home()/".agents/GWF-01/Lead-@LEAD_REVISION@/Invoke-Lead.ps1"
+PIN = "@LEAD_SHA256@"
+DONE = {"completed", "withdrawn", "proof-retained"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def describe(row):
+    state = row["state"]
+    released = bool(row.get("retained"))
+    bound = bool(row.get("execution")) and not released and state not in DONE | {"reserved","queued","blocked"}
+    action = "Continue the original Local execution"
+    if released:
+        action = "Coordinator collects verified handoffs via claim-combined"
+    elif state in ("queued", "blocked"):
+        action = "In Local Lead01 retry the saved owner request after the conflict clears"
+    elif row.get("stale"):
+        action = "Reconcile the stale owner and original execution before dispatch"
+    elif state == "reserved":
+        action = "Open the assigned Local worker, verify cwd, run begin and bind the actual execution"
+    elif state in ("failed", "interrupted"):
+        action = "Verify the original live execution and evidence. Never reassign on timeout."
+    return dict(id=row["id"], owner=row["owner"], state=state, reason=row["next"],
+                worker=row.get("worker"), execution=row.get("execution") if bound else None,
+                dispatch="bound" if bound else "no agent dispatched",
+                integration=(row.get("retained") or {}).get("request", {}).get("coordinator"),
+                automatic="none between sessions", next=action)
+
+
+def invoke(repo, op, path=None):
+    require(hashlib.sha256(LAUNCHER.read_bytes()).hexdigest() == PIN, "launcher drift")
+    cmd = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(LAUNCHER),
+           "-Repository", str(repo), "-Operation", op]
+    if path:
+        cmd += ["-Request", str(path)]
+    result = subprocess.run(cmd, capture_output=True, encoding="utf8")
+    if result.returncode:
+        if "sqlite3.OperationalError: database is locked" in result.stderr:
+            raise BlockingIOError("shared registry busy")
+        raise ValueError(result.stderr)
+    return json.loads(result.stdout)
+
+
+def retry_busy(call):
+    for attempt in range(3):
+        try:
+            return call()
+        except BlockingIOError:
+            if attempt == 2:
+                raise
+            time.sleep(0.15 * (attempt + 1))
+
+
+def check_recovery(req, row, worker, evidence, live):
+    require(row["state"] in ("interrupted", "failed") and not worker.get("frozen")
+            and row["owner"] == worker["owner"] == req["owner"]
+            and worker["root"] == row["root"] and worker["task"] == req["id"]
+            and req["execution"] == row["execution"] and req["started"] == row["started"],
+            "preserve existing lease")
+    proof = row["evidence"]
+    require(live(proof["pid"], proof["processStart"]), "unverified live execution")
+    require(Path(worker["recovery"]) == evidence and proof["files"], "recovery path or proof")
+    for name, digest in proof["files"].items():
+        file = evidence/name
+        require(name == file.name and ":" not in name and file.resolve(strict=True).parent == evidence and file.parent == evidence
+                and not file.is_symlink() and hashlib.sha256(file.read_bytes()).hexdigest() == digest,
+                "evidence drift")
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", "-C", row["root"], *args],
+                                       encoding="utf8").strip()
+    require(git("branch", "--show-current") == worker["branch"] == row["spec"]["branch"]
+            and git("rev-parse", "HEAD") == worker["commit"] == row["manifest"]["head"]
+            and not git("status", "--porcelain"), "uncommitted or changed inputs")
+    # Installed resume repeats scoped Preflight, pins and manifest comparison atomically.
+
+
+def live_process(pid, started):
+    require(type(pid) is int and pid > 0 and started, "missing process identity")
+    script = "(Get-Process -Id " + str(pid) + " -ErrorAction Stop).StartTime.ToUniversalTime().Ticks"
+    return subprocess.check_output(["pwsh", "-NoProfile", "-Command", script],
+                                   encoding="utf8").strip() == str(started)
+
+
+def precheck(req):
+    """Route requests needing new Foundation decisions before reserving a developer."""
+    spec = req["spec"]
+    if spec["project"] != "@PRESERVATION_PROJECT@":
+        return
+    config = json.loads((Path.home()/".agents/GWF-01/current.json").read_text(encoding="utf-8-sig"))
+    folder = Path(config["foundation"])/"procedures/continuity"
+    for name in ("feature_history.py","feature_history.json"):
+        require(hashlib.sha256((folder/name).read_bytes()).hexdigest() ==
+                config["pins"]["continuity/"+name], "historical pin drift")
+    helper = runpy.run_path(str(folder/"feature_history.py"))
+    policy = json.loads((folder/"feature_history.json").read_bytes())
+    if req["id"] in policy or "read_scope" not in helper:
+        return  # Keep existing task-specific decisions and the previous installed bundle.
+    policy["_reviewedReads"] = helper["REVIEWED_READS"]
+    for row in helper["read_scope"](policy,spec):
+        def observed(*args):
+            return subprocess.check_output(["git","--no-optional-locks","--no-lazy-fetch","-C",
+                                            row["root"],*args],encoding="utf8").rstrip("\n")
+        require(observed("rev-parse","HEAD") == row["head"]
+                and observed("branch","--show-current") == row["branch"]
+                and observed("ls-files","--stage","--",row["path"]) == row["index"]
+                and observed("status","--porcelain","--",row["path"])[:2] == row["state"],
+                "Foundation review required before dispatch, historical checkout drift")
+        for item in (Path(row["root"])/row["path"],Path(row["copy"])):
+            require(hashlib.sha256(helper["plain"](item).read_bytes()).hexdigest() == row["sha256"],
+                    "Foundation review required before dispatch, changed " + row["path"])
+
+
+def session(op, path, call, expected=None):
+    state = retry_busy(lambda: call("status"))
+    rows = state["requests"]
+    if op == "status":
+        return [describe(row) for row in rows.values() if row["state"] not in DONE]
+    raw = path.read_bytes()
+    require(expected is None or hashlib.sha256(raw).hexdigest() == expected, "admission input drift")
+    req = json.loads(raw.decode("utf-8-sig"))
+    row = rows.get(req["id"])
+    if expected and op == "submit" and not row:
+        precheck(req)
+    if row:
+        if op == "bind":
+            require(not row["stale"], "stale reservation needs owner reconciliation")
+        require(req["owner"] == row["owner"], "owner changed")
+        if op == "submit":
+            require(req["spec"] == row["spec"], "changed assignment")
+            if row["state"] in ("queued","blocked") and not row.get("root"):
+                op = "retry"  # One owner-initiated retry on replay. No unattended dispatch.
+            else:
+                return dict(row, duplicate=True)
+        if op == "retry" and row["state"] not in ("queued", "blocked"):
+            return dict(row, duplicate=True)
+        if op in ("bind", "result") and row["state"] != "reserved" and row.get("execution"):
+            require((row["execution"], row["started"]) == (req["execution"], req["started"]),
+                    "execution changed")
+            if op == "bind" or row.get("commit") == req.get("commit") and row["state"] in ("review","ready","completed"):
+                if op == "bind":
+                    require(row["state"] == "running", "inactive execution")
+                if op == "result":
+                    require(row["evidence"] == req["evidence"], "delivery drift")
+                return dict(row, duplicate=True)
+        if op == "resume":
+            check_recovery(req, row, state["workers"][req["id"]], path.parent, live_process)
+    elif op != "submit":
+        raise ValueError("unknown assignment")
+    if expected and op == "retry":
+        precheck(row)
+    def deliver():
+        require(path.read_bytes() == raw, "request drift")
+        result = call(op, path)
+        require(result["id"] == req["id"] and result["owner"] == req["owner"]
+                and (op != "submit" or result["spec"] == req["spec"]),
+                f"Conflict with {result['id']} owned by {result['owner']}. Preserve both requests.")
+        return result
+    return retry_busy(deliver)
+
+
+if __name__ == "__main__":
+    repo, operation, *args = sys.argv[1:]
+    require(operation in ("submit","retry","bind","resume","result","status"), "unknown operation")
+    if operation != "status":
+        require(len(args) == 2, "use Invoke-StorageLead.ps1")
+    print(json.dumps(session(operation, Path(args[0]) if args else None,
+                             lambda *a: invoke(repo, *a), args[1].lower() if args else None)))

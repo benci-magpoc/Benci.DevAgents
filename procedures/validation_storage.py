@@ -77,8 +77,24 @@ def processes():
     return subprocess.check_output(["powershell", "-NoProfile", "-Command", cmd.replace("__SELF__", str(os.getpid()))], text=True).splitlines()
 
 
+def inventory_roots(archive):
+    """Only an explicitly optional legacy directory may be absent."""
+    active = Path(CONFIG["ValidationRoot"])
+    optional = set(map(Path, CONFIG.get("OptionalLegacyRoots", [])))
+    roots = [plain(active)]
+    for legacy in map(Path, CONFIG["LegacyRoots"]):
+        try:
+            roots.append(plain(legacy))
+        except FileNotFoundError:
+            if legacy not in optional:
+                raise
+    roots.append(plain(archive))
+    return roots
+
+
 def inventory(roots, repos):
     seen, rows, totals = set(), [], {}
+    classes = dict.fromkeys(("Project", "Scratch", "Review", "Evidence", "Builds", "Archives", "Other"), 0)
     live = processes()
     refs = {}
     for repo in repos:
@@ -117,7 +133,7 @@ def inventory(roots, repos):
                         row["state"] = "B process reference"
                 else:
                     row.update(state="A archive", task=root.name, recovery="retain originals")
-                for p in files(root, row["skipped"]):
+                for p in ([root] if root.is_file() else files(root, row["skipped"])):
                     info = p.stat(follow_symlinks=False)
                     row["last"] = max(row["last"], info.st_mtime)
                     if info.st_nlink > 1:
@@ -127,7 +143,10 @@ def inventory(roots, repos):
                             continue
                         seen.add(ident)
                     row["logical"] += info.st_size
-                    row["allocated"] += (allocated(p) + 4095) // 4096 * 4096
+                    size = (allocated(p) + 4095) // 4096 * 4096
+                    row["allocated"] += size
+                    kind = p.relative_to(root).parts[0] if base.name == "CodexValidation" else "Archives"
+                    classes[kind if kind in classes else "Other"] += size
                     row["files"] += 1
                     if p.relative_to(root).as_posix().removeprefix("Project/Library/") in SIGNATURES:
                         row["candidateBytes"] += info.st_size
@@ -135,7 +154,13 @@ def inventory(roots, repos):
                 row.update(error=str(exc), state="D incomplete inventory")
             totals[row["task"]] = totals.get(row["task"], 0) + row["allocated"]
             print(root.name, row["task"], row["allocated"], row.get("error", ""), flush=True, file=sys.stderr)
-    return dict(allocation="Estimated 4 KiB clusters, compressed size rounded up. Excludes directory overhead. Resident data may overcount.", workspaces=sorted(rows, key=lambda x: -x["allocated"]), byTask=totals)
+    warnings = [name for name, threshold in (("Archives","ArchiveWarningGiB"),("Builds","BuildWarningGiB"))
+                if classes[name] >= CONFIG[threshold] * 2**30]
+    for name in warnings:
+        print(f"Review retained {name}: {classes[name]} bytes", file=sys.stderr)
+    return dict(classes=classes, totalBytes=sum(classes.values()), warnings=warnings,
+                incomplete=any(row["skipped"] or row.get("error") for row in rows),
+                allocation="Estimated 4 KiB clusters, compressed size rounded up. Excludes directory overhead. Resident data may overcount.", workspaces=sorted(rows, key=lambda x: -x["allocated"]), byTask=totals)
 
 
 def digest(path):
@@ -192,6 +217,12 @@ def inactive(root):
 
 def completion(root, revision=None):
     record = inactive(root)
+    if record.get("Layout") == 2:
+        import runpy
+        budget = runpy.run_path(str(Path(__file__).with_name("storage_budget.py")))
+        current = budget["reservation"](root, set())
+        if current:
+            check(not current["Uncertain"] and not current["LiveChildren"], "Unverified allocation or active child")
     source = plain(Path(record["Source"]))
     receipt = root / "COMPLETE.json"
     if not revision:
@@ -369,18 +400,46 @@ def main():
     if args.release_plan and args.action != "complete":
         parser.error("--release-plan requires complete")
     if args.action == "inventory":
-        roots = [args.path] if args.path else [Path(CONFIG["ValidationRoot"]), *map(Path, CONFIG["LegacyRoots"]), args.archive]
+        roots = [args.path] if args.path else inventory_roots(args.archive)
         result = inventory(roots, args.repository)
     elif args.action == "complete":
         check(args.revision and args.confirm_inactive, "Require reviewed handoff and exact revision")
+        # Share the stage lock through sealing. A managed child can outlive its parent.
+        marker = identity(args.path)
+        if marker.get("Layout") == 2:
+            guard = plain(args.path/"stage.lock").open("rb")
+            check(guard.read() in (b"", b"finished"), "Interrupted stage needs verified recovery")
         result = completion(args.path, args.revision)
         if args.release_plan:
             check(digest(args.release_plan) == args.approved_sha256, "Require exact reviewed manifest")
             plan = json.loads(plain(args.release_plan).read_bytes())
             check(cache_plan(args.path, args.revision) == plan, "Completion preview changed")
-        write(args.path / "COMPLETE.json", result)
+        managed = (not args.release_plan and marker.get("ScratchPolicy") == "reproducible-scratch-v1"
+                   and marker.get("Layout") == 2 and "scratch.json" in result["evidence"])
+        if managed:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            try:
+                import managed_scratch
+            finally:
+                sys.path.pop(0)
+            managed_scratch.released_owner(args.path, marker.get("AssignmentOwner"), marker["Task"], args.revision)
+        target = args.path / "COMPLETE.json"
+        if target.exists():
+            check(result == json.loads(plain(target).read_bytes()), "Completion drift")
+        else:
+            pending = args.path / ("completion-" + uuid.uuid4().hex + ".pending")
+            write(pending, result)
+            pending.rename(target)  # Windows refuses replacement. Partial files never release space.
         if args.release_plan:
             execute(args.release_plan, True, args)
+        if managed:
+            # Keep the stage guard through release, even on an idempotent completion.
+            try:
+                state = managed_scratch.release(args.path, result)
+            except Exception as exc:
+                print(f"Scratch held or incomplete. Inspect recovery journal. {exc}", file=sys.stderr)
+                raise
+            print("Managed scratch " + state, file=sys.stderr)
     elif args.action == "verify":
         result = recovery(args.path)
     elif args.action in ("preview", "migration-preview"):
